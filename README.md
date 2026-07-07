@@ -6,7 +6,7 @@ refined scores, lighting direction) via the Claude API.
 
 Built as a local replacement for Spotify's retired `audio-features` /
 `audio-analysis` endpoints. Extracted from
-[casambi-go](https://github.com/migueltejeda/casambi-go), where it drives a
+[casambi-go](https://github.com/tejedamiguel6/casambi-go), where it drives a
 music-reactive lighting rig.
 
 ## Layers
@@ -26,7 +26,7 @@ the model genuinely knows the track. Output is validated and clamped.
 ## Usage
 
 ```go
-import analyzer "github.com/migueltejeda/song-analyzer"
+import analyzer "github.com/tejedamiguel6/song-analyzer-golang"
 
 // DSP profiling from live audio
 sess := analyzer.NewSession("Digital Love", "Daft Punk", progressMS)
