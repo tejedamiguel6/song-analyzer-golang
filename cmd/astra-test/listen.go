@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gordonklaus/portaudio"
@@ -81,14 +82,14 @@ func parseSpotify(s string) (*SpotifyState, error) {
 // BlackHole, and returns mono float32 little-endian PCM at the analyzer's
 // sample rate as a stream. (ffmpeg's avfoundation input drops ~10% of
 // BlackHole's audio, which squeezes the recording and inflates BPM.)
-func openCapture(want string) (io.Reader, func(), error) {
+func openCapture(want string) (io.Reader, string, func(), error) {
 	if err := portaudio.Initialize(); err != nil {
-		return nil, nil, fmt.Errorf("PortAudio: %w", err)
+		return nil, "", nil, fmt.Errorf("PortAudio: %w", err)
 	}
 	devices, err := portaudio.Devices()
 	if err != nil {
 		portaudio.Terminate()
-		return nil, nil, err
+		return nil, "", nil, err
 	}
 	var dev *portaudio.DeviceInfo
 	var names []string
@@ -103,7 +104,7 @@ func openCapture(want string) (io.Reader, func(), error) {
 	}
 	if dev == nil {
 		portaudio.Terminate()
-		return nil, nil, fmt.Errorf("no audio input matching %q (found: %s)", want, strings.Join(names, ", "))
+		return nil, "", nil, fmt.Errorf("no audio input matching %q (found: %s)", want, strings.Join(names, ", "))
 	}
 
 	channels := min(dev.MaxInputChannels, 2)
@@ -120,12 +121,12 @@ func openCapture(want string) (io.Reader, func(), error) {
 	}, in)
 	if err != nil {
 		portaudio.Terminate()
-		return nil, nil, fmt.Errorf("open %s: %w", dev.Name, err)
+		return nil, "", nil, fmt.Errorf("open %s: %w", dev.Name, err)
 	}
 	if err := stream.Start(); err != nil {
 		stream.Close()
 		portaudio.Terminate()
-		return nil, nil, fmt.Errorf("start %s: %w", dev.Name, err)
+		return nil, "", nil, fmt.Errorf("start %s: %w", dev.Name, err)
 	}
 
 	pr, pw := io.Pipe()
@@ -166,7 +167,7 @@ func openCapture(want string) (io.Reader, func(), error) {
 		stream.Close()
 		portaudio.Terminate()
 	}
-	return pr, closeFn, nil
+	return pr, dev.Name, closeFn, nil
 }
 
 // recorderConfig sets when recording starts and stops. All durations are
@@ -308,7 +309,7 @@ func trimSilence(x []float64, threshold float64) []float64 {
 // With useSpotify false the Spotify app is ignored (for other players, or
 // when Spotify is playing on a different device and only controlled here).
 func listenRecording(device string, useSpotify bool) (*Recording, error) {
-	pipe, closeCapture, err := openCapture(device)
+	pipe, devName, closeCapture, err := openCapture(device)
 	if err != nil {
 		return nil, err
 	}
@@ -331,29 +332,58 @@ func listenRecording(device string, useSpotify bool) (*Recording, error) {
 		}
 	}()
 
+	fmt.Printf("Listening on %s.\n", devName)
 	if useSpotify {
-		fmt.Println("Listening on BlackHole. Play a song in Spotify on this Mac, from the start.")
+		fmt.Println("Play a song in Spotify from the start (on this Mac, or on speakers the mic can hear).")
 		fmt.Println("Recording stops when the track changes or pauses, or after 5 s of silence.")
 	} else {
-		fmt.Println("Listening on BlackHole. Play a song from the start; recording stops after 5 s of silence.")
+		fmt.Println("Play a song from the start; recording stops after 5 s of silence.")
 	}
 	fmt.Println("Press Enter to stop early and analyze, Ctrl+C to quit without sending.")
 
-	var start *SpotifyState
-	var startedAt time.Time
+	// Spotify alignment: start is the Spotify state once it is playing, and
+	// offset is where in the song the recording's first sample falls. When
+	// room noise starts the recording before the song, offset is negative.
+	var (
+		mu        sync.Mutex
+		start     *SpotifyState
+		offset    float64
+		startedAt time.Time
+	)
+	recDone := make(chan struct{})
+	defer close(recDone)
 	onStart := func() {
 		startedAt = time.Now()
 		if !useSpotify {
 			fmt.Println("● Recording")
 			return
 		}
-		if s, err := spotifyNow(); err == nil && s != nil && s.State == "playing" {
-			start = s
-			fmt.Printf("● Recording “%s” by %s (from %s into the track)\n", s.Name, s.Artist, fmtTime(s.PositionS))
-			go watchSpotify(s.ID, stop)
-		} else {
-			fmt.Println("● Recording (Spotify app not detected; will stop on silence or Enter)")
-		}
+		fmt.Println("● Recording")
+		go func() {
+			tick := time.NewTicker(500 * time.Millisecond)
+			defer tick.Stop()
+			for {
+				s, err := spotifyNow()
+				if err != nil || s == nil {
+					fmt.Println("  (Spotify app not detected; will stop on silence or Enter)")
+					return
+				}
+				if s.State == "playing" {
+					mu.Lock()
+					start = s
+					offset = s.PositionS - time.Since(startedAt).Seconds()
+					mu.Unlock()
+					fmt.Printf("  Song: “%s” by %s (%s into the track)\n", s.Name, s.Artist, fmtTime(s.PositionS))
+					watchSpotify(s.ID, stop)
+					return
+				}
+				select {
+				case <-recDone:
+					return
+				case <-tick.C:
+				}
+			}
+		}()
 	}
 
 	cfg := defaultRecorder
@@ -362,13 +392,13 @@ func listenRecording(device string, useSpotify bool) (*Recording, error) {
 		switch {
 		case allZero && !warned:
 			warned = true
-			fmt.Println("\n⚠ BlackHole is giving pure digital silence. If music is playing, macOS is")
+			fmt.Printf("\n⚠ %s is giving pure digital silence. If music is playing, macOS is\n", devName)
 			fmt.Println("  almost certainly blocking audio input for this terminal app: open System")
 			fmt.Println("  Settings → Privacy & Security → Microphone, turn on the app you're running")
 			fmt.Println("  this in (e.g. Visual Studio Code), quit and reopen it, then try again.")
 			fmt.Println("  Press Ctrl+C to quit.")
 		case !allZero && int(waitedS)%30 == 0:
-			fmt.Printf("…still waiting for sound (%.0fs). Is Spotify playing on this Mac?\n", waitedS)
+			fmt.Printf("…still waiting for sound (%.0fs). Is music playing where %s can hear it?\n", waitedS, devName)
 		}
 	}
 	samples, reason, err := recordSong(pipe, cfg, stop, cancel, onStart)
@@ -384,20 +414,41 @@ func listenRecording(device string, useSpotify bool) (*Recording, error) {
 		return nil, fmt.Errorf("only %.0fs recorded; need at least %.0fs", dur, analyzer.MinSeconds)
 	}
 
-	rec := &Recording{
-		Name:      "recording-" + startedAt.Format("2006-01-02-150405"),
-		DurationS: dur,
-	}
-	if start != nil {
-		rec.Name = start.Name
-		rec.Artist = start.Artist
-		rec.OffsetS = start.PositionS
-		if start.PositionS > 2 {
-			fmt.Printf("Note: recording began %s into the song, so Astra won't hear the start.\n", fmtTime(start.PositionS))
+	mu.Lock()
+	st, off := start, offset
+	mu.Unlock()
+
+	rec := &Recording{Name: "recording-" + startedAt.Format("2006-01-02-150405")}
+	if st != nil {
+		rec.Name = st.Name
+		rec.Artist = st.Artist
+		// Drop audio recorded before the song began (room noise), keeping
+		// a quarter second so the first beat isn't clipped.
+		if lead := -off - 0.25; lead > 0 {
+			cut := min(len(samples), int(lead*analyzer.SampleRate))
+			samples = samples[cut:]
+			off += float64(cut) / analyzer.SampleRate
 		}
-		if missed := start.DurationS - (start.PositionS + dur); missed > 5 {
+		// Track changes are noticed up to ~2 s late; drop the next song's
+		// opening by cutting at the song's known length.
+		if st.DurationS > 0 {
+			keep := int((st.DurationS - off + 0.25) * analyzer.SampleRate)
+			if keep > 0 && keep < len(samples) {
+				samples = samples[:keep]
+			}
+		}
+		rec.OffsetS = off
+		if off > 2 {
+			fmt.Printf("Note: recording began %s into the song, so Astra won't hear the start.\n", fmtTime(off))
+		}
+		if missed := st.DurationS - (off + float64(len(samples))/analyzer.SampleRate); missed > 5 {
 			fmt.Printf("Note: recording ended %s before the song did.\n", fmtTime(missed))
 		}
+	}
+	dur = float64(len(samples)) / analyzer.SampleRate
+	rec.DurationS = dur
+	if dur < analyzer.MinSeconds {
+		return nil, fmt.Errorf("only %.0fs of the song recorded; need at least %.0fs", dur, analyzer.MinSeconds)
 	}
 
 	// DSP on 60 s from 30 s in (or from the start if the recording is short).

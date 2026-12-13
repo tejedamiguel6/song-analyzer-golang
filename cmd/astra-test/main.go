@@ -10,6 +10,7 @@
 //	export OPENAI_API_KEY=...
 //	go run ./cmd/astra-test song1.mp3 song2.m4a   # from files
 //	go run ./cmd/astra-test -listen               # record what Spotify plays
+//	go run ./cmd/astra-test -listen -device "Studio Display"   # via a mic (e.g. Sonos)
 //
 // Listen mode records one song through BlackHole while it plays, keeps the
 // audio in memory only, and uses the Spotify desktop app (via AppleScript)
@@ -153,7 +154,7 @@ func main() {
 	dryRun := flag.Bool("dry-run", false, "decode and run DSP only; do not call the API")
 	hint := flag.Bool("hint", false, "tell Astra the DSP-measured BPM and key (off = blind test)")
 	listen := flag.Bool("listen", false, "record one song from Spotify through BlackHole instead of reading files")
-	device := flag.String("device", "BlackHole", "audio input to record from in -listen mode (name or part of it)")
+	device := flag.String("device", "BlackHole", "audio input for -listen: BlackHole for audio played on this Mac, or a mic name (e.g. \"Studio Display\") to hear speakers like Sonos")
 	labels := flag.String("labels", "", "ground-truth timings file for -listen mode")
 	noSpotify := flag.Bool("no-spotify", false, "in -listen mode, don't read the Spotify app (use when playing from something else)")
 	flag.Usage = func() {
