@@ -7,6 +7,7 @@ import (
 	"math"
 	"strings"
 	"testing"
+	"time"
 
 	analyzer "github.com/tejedamiguel6/song-analyzer-golang"
 )
@@ -45,7 +46,7 @@ func TestRecordStartsOnSoundAndStopsOnSilence(t *testing.T) {
 	audio := pcm("0111001111", 1)
 
 	started := 0
-	out, reason, err := recordSong(bytes.NewReader(audio), testCfg(), nil, nil, func() { started++ })
+	out, reason, err := recordSong(bytes.NewReader(audio), testCfg(), nil, nil, func(int) { started++ })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +62,7 @@ func TestRecordStartsOnSoundAndStopsOnSilence(t *testing.T) {
 func TestRecordStopChannelAndCancel(t *testing.T) {
 	stop := make(chan string, 1)
 	calls := 0
-	onStart := func() { calls++; stop <- "track changed" }
+	onStart := func(int) { calls++; stop <- "track changed" }
 	out, reason, err := recordSong(bytes.NewReader(pcm("1111", 1)), testCfg(), stop, nil, onStart)
 	if err != nil || reason != "track changed" || len(out) == 0 {
 		t.Fatalf("out=%.2fs reason=%q err=%v", secs(out), reason, err)
@@ -154,5 +155,80 @@ func TestRecordWarnsOnDigitalSilence(t *testing.T) {
 	recordSong(bytes.NewReader(b.Bytes()), cfg, nil, nil, nil)
 	if len(calls) != 1 || calls[0] {
 		t.Errorf("faint noise: calls = %v, want one allZero=false", calls)
+	}
+}
+
+func TestRecordReportsLeadSamples(t *testing.T) {
+	// Sound begins 1 s in. When onStart fires, the recording already holds
+	// the pre-roll chunk and the chunk that tripped the threshold (0.1 s
+	// each): the caller needs that count to time the first sample.
+	lead := -1
+	out, _, err := recordSong(bytes.NewReader(pcm("0111", 1)), testCfg(), nil, nil, func(n int) { lead = n })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := 2 * defaultRecorder.ChunkFrames; lead != want {
+		t.Errorf("lead = %d samples, want %d (pre-roll + first loud chunk)", lead, want)
+	}
+	if len(out) < lead {
+		t.Errorf("recording has %d samples, fewer than the lead %d", len(out), lead)
+	}
+}
+
+func TestSongOffset(t *testing.T) {
+	recStart := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	at := func(s float64) time.Time { return recStart.Add(time.Duration(s * float64(time.Second))) }
+
+	// The recording's first sample is 4.2 s into the song. Readings come
+	// once a second; one arrives 0.6 s stale and one after a jump.
+	var ps []posSample
+	for i := 1; i <= 21; i++ {
+		ps = append(ps, posSample{At: at(float64(i)), PositionS: 4.2 + float64(i)})
+	}
+	ps[5].PositionS -= 0.6
+	ps[12].PositionS += 3
+	off, spread := songOffset(ps, recStart)
+	if math.Abs(off-4.2) > 1e-6 {
+		t.Errorf("offset = %.3f, want 4.2 (outliers must not move it)", off)
+	}
+	if spread > 0.01 {
+		t.Errorf("spread = %.3f, want ≈0: the middle 80%% of readings agree", spread)
+	}
+
+	// Jittery readings (±100 ms) are reported as such.
+	ps = ps[:0]
+	for i := 1; i <= 40; i++ {
+		ps = append(ps, posSample{At: at(float64(i)), PositionS: 10 + float64(i) + 0.1*math.Sin(float64(i))})
+	}
+	off, spread = songOffset(ps, recStart)
+	if math.Abs(off-10) > 0.05 || spread < 0.1 || spread > 0.2 {
+		t.Errorf("jittery: offset %.3f spread %.3f", off, spread)
+	}
+
+	// The song started before the recording's first sample was heard: a
+	// reading taken 0.3 s after the first sample, 2.0 s into the song.
+	off, _ = songOffset([]posSample{{At: at(0.3), PositionS: 2.0}}, recStart)
+	if math.Abs(off-1.7) > 1e-6 {
+		t.Errorf("single reading: offset = %.3f, want 1.7", off)
+	}
+	if off, spread := songOffset(nil, recStart); off != 0 || spread != 0 {
+		t.Errorf("no readings: %v %v", off, spread)
+	}
+}
+
+func TestSpotifyTrackID(t *testing.T) {
+	const id = "0VjIjW4GlUZAMYd2vXMi3b"
+	for in, want := range map[string]string{
+		"spotify:track:" + id: id,
+		id:                    id,
+		"https://open.spotify.com/track/" + id + "?si=xyz": id,
+		"spotify:local:Artist:Album:Title:123":             "",
+		"spotify:episode:" + id:                            "",
+		"too-short":                                        "",
+		"":                                                 "",
+	} {
+		if got := spotifyTrackID(in); got != want {
+			t.Errorf("spotifyTrackID(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

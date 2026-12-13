@@ -1,9 +1,11 @@
 // Command astra-test is a one-off bake-off: it sends whole songs to OpenAI's
 // GPT-6.3 Astra (audio input via the Responses API), asks for a detailed
 // song map (sections, drops, instrument and vocal entries, energy curve),
-// and snaps every timestamp onto the beat grid measured by this package's
-// DSP analyzer. If you write down your own timings for a song, it scores
-// Astra against them.
+// and snaps every timestamp onto a beat grid. The grid is fitted to the whole
+// recording, starting from the song's public tempo (looked up from its
+// Spotify ID, or given with -bpm), the model's tempo, or the DSP's estimate;
+// see grid.go. If you write down your own timings for a song, it scores Astra
+// against them.
 //
 // Usage:
 //
@@ -11,6 +13,8 @@
 //	go run ./cmd/astra-test song1.mp3 song2.m4a   # from files
 //	go run ./cmd/astra-test -listen               # record what Spotify plays
 //	go run ./cmd/astra-test -listen -device "Studio Display"   # via a mic (e.g. Sonos)
+//	go run ./cmd/astra-test -listen -dry-run      # free: record, look up the tempo, fit the grid, no API call
+//	go run ./cmd/astra-test -bpm 122 song.mp3     # start the grid fit from a tempo you know
 //
 // Listen mode records one song through BlackHole while it plays, keeps the
 // audio in memory only, and uses the Spotify desktop app (via AppleScript)
@@ -49,8 +53,9 @@ import (
 const (
 	responsesURL = "https://api.openai.com/v1/responses"
 
-	// Approximate list prices (USD per million tokens) from launch coverage
-	// of GPT-6.3 Astra; check OpenAI's pricing page before relying on them.
+	// List prices (USD per million tokens) for gpt-6.3-astra, standard tier,
+	// as read from OpenAI's pricing page on 2026-12-13. Audio is billed at 20
+	// input tokens per second. Other models or tiers (batch is half) differ.
 	priceInPerM  = 8.0
 	priceOutPerM = 40.0
 
@@ -102,10 +107,31 @@ type Energy struct {
 type Usage struct {
 	InputTokens  int `json:"input_tokens"`
 	OutputTokens int `json:"output_tokens"`
+	// The API's breakdowns, kept as sent. Output details carry
+	// reasoning_tokens (thinking, billed as output); input details carry any
+	// cache read/write counts. Loosely typed so an unexpected field can never
+	// make a paid reply unreadable.
+	InputDetails  map[string]any `json:"input_tokens_details,omitempty"`
+	OutputDetails map[string]any `json:"output_tokens_details,omitempty"`
 }
 
 func (u Usage) CostUSD() float64 {
 	return float64(u.InputTokens)/1e6*priceInPerM + float64(u.OutputTokens)/1e6*priceOutPerM
+}
+
+// ReasoningTokens is how many of the output tokens were thinking rather than
+// the reply; ok is false when the API didn't say.
+func (u Usage) ReasoningTokens() (n int, ok bool) {
+	v, ok := u.OutputDetails["reasoning_tokens"].(float64)
+	return int(v), ok
+}
+
+// outputSplit describes the output tokens for the report line.
+func (u Usage) outputSplit() string {
+	if n, ok := u.ReasoningTokens(); ok {
+		return fmt.Sprintf("%d out tokens (%d thinking + %d reply)", u.OutputTokens, n, u.OutputTokens-n)
+	}
+	return fmt.Sprintf("%d out tokens", u.OutputTokens)
 }
 
 // Label is one ground-truth moment from a .labels.txt file.
@@ -160,7 +186,10 @@ func main() {
 	noSpotify := flag.Bool("no-spotify", false, "in -listen mode, don't read the Spotify app (use when playing from something else)")
 	retry := flag.Bool("retry", false, "resend recordings saved after a failed Astra call (in <out>/pending)")
 	force := flag.Bool("force", false, "analyze songs again even if they already have a song map")
-	flag.StringVar(&gridMode, "grid", "auto", "beat grid to snap to: auto (DSP unless its confidence is low and it disagrees with Astra), dsp, or astra")
+	flag.StringVar(&gridMode, "grid", "auto", "beat grid to snap to: auto (a grid fitted to the whole recording when a steady beat is found, else the older DSP/Astra rule), fit, dsp, or astra")
+	flag.Float64Var(&manualBPM, "bpm", 0, "the song's known tempo, as the starting point for the grid fit (instead of looking it up)")
+	spotifyID := flag.String("spotify-id", "", "with a file: the song's Spotify track ID or link, to look up its public tempo")
+	noPublic := flag.Bool("no-public", false, "don't look up the song's public tempo (ReccoBeats, Deezer)")
 	regrid := flag.Bool("regrid", false, "re-snap existing results in <out> to the beat grid (no API calls)")
 	flag.BoolVar(&exportMode, "export", false, "with -listen or files: save the MP3 and a prompt for ChatGPT instead of calling the API")
 	doImport := flag.Bool("import", false, "finish ChatGPT exports from their reply (.reply.txt or clipboard); optional song name filter as argument")
@@ -170,9 +199,18 @@ func main() {
 	}
 	flag.Parse()
 	switch gridMode {
-	case "auto", "dsp", "astra":
+	case "auto", "fit", "dsp", "astra":
 	default:
-		fmt.Fprintln(os.Stderr, "-grid must be auto, dsp or astra")
+		fmt.Fprintln(os.Stderr, "-grid must be auto, fit, dsp or astra")
+		os.Exit(2)
+	}
+	publicLookup = !*noPublic
+	if *spotifyID != "" && spotifyTrackID(*spotifyID) == "" {
+		fmt.Fprintln(os.Stderr, "-spotify-id must be a Spotify track ID, spotify:track:… URI or open.spotify.com track link")
+		os.Exit(2)
+	}
+	if manualBPM != 0 && !plausibleBPM(manualBPM) {
+		fmt.Fprintln(os.Stderr, "-bpm must be between 40 and 220")
 		os.Exit(2)
 	}
 	hasFiles := flag.NArg() > 0 && !*doImport
@@ -278,7 +316,11 @@ func main() {
 			if !*force && alreadyMapped(*outDir, name, "") {
 				return nil, fmt.Errorf("%q is %w", name, errAlreadyMapped)
 			}
-			return fileRecording(path)
+			rec, err := fileRecording(path)
+			if rec != nil {
+				rec.SpotifyID = spotifyTrackID(*spotifyID)
+			}
+			return rec, err
 		})
 	}
 	if !*dryRun && !exportMode {
@@ -303,6 +345,17 @@ type Recording struct {
 	// PendingPath is set when the recording was loaded for -retry; the
 	// saved copy is deleted once Astra succeeds.
 	PendingPath string
+	// SpotifyID is the bare Spotify track ID when known ("" for local files).
+	SpotifyID string
+	// Onsets is the whole recording's onset envelope, for the grid fit; its
+	// first frame is at OffsetS on the song's clock.
+	Onsets Onsets
+	// Public is the song's published tempo, once looked up.
+	Public *PublicTempo
+}
+
+func (rec *Recording) gridInputs(m *SongMap) gridInputs {
+	return gridInputs{Profile: rec.Profile, Map: m, Onsets: rec.Onsets, OnsetStartS: rec.OffsetS, Public: rec.Public}
 }
 
 func fileRecording(path string) (*Recording, error) {
@@ -313,7 +366,11 @@ func fileRecording(path string) (*Recording, error) {
 	if dur > maxDurationSec {
 		return nil, fmt.Errorf("%.0fs long; Astra accepts at most %d minutes", dur, maxDurationSec/60)
 	}
-	profile, err := dspProfile(path, dur)
+	samples, err := decodePCM(path)
+	if err != nil {
+		return nil, err
+	}
+	profile, err := dspProfile(samples, strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)))
 	if err != nil {
 		return nil, fmt.Errorf("DSP analysis: %w", err)
 	}
@@ -327,6 +384,7 @@ func fileRecording(path string) (*Recording, error) {
 		Profile:    profile,
 		DurationS:  dur,
 		LabelsPath: strings.TrimSuffix(path, filepath.Ext(path)) + ".labels.txt",
+		Onsets:     analyzer.OnsetEnvelope(samples),
 	}, nil
 }
 
@@ -338,8 +396,14 @@ func analyzeRecording(c *Client, rec *Recording, outDir string, dryRun, hint boo
 		return Usage{}, fmt.Errorf("encoded audio is %d MB, too large to send inline", len(rec.MP3)>>20)
 	}
 	fmt.Printf("Encoded %.1f MB mono MP3 for upload\n", float64(len(rec.MP3))/1e6)
+	attachPublic(rec)
+	if rec.Public != nil {
+		fmt.Printf("Public tempo: %s\n", rec.Public)
+	}
 
 	if dryRun {
+		g := chooseGrid(rec.gridInputs(nil), gridMode)
+		printGrid(g)
 		fmt.Println("Dry run: skipping Astra.")
 		return Usage{}, nil
 	}
@@ -366,8 +430,8 @@ func analyzeRecording(c *Client, rec *Recording, outDir string, dryRun, hint boo
 	if rec.PendingPath != "" {
 		removePending(rec.PendingPath)
 	}
-	fmt.Printf("done in %s · %d in / %d out tokens ≈ $%.3f\n",
-		elapsed.Round(time.Second), usage.InputTokens, usage.OutputTokens, usage.CostUSD())
+	fmt.Printf("done in %s · %d in / %s ≈ $%.3f\n",
+		elapsed.Round(time.Second), usage.InputTokens, usage.outputSplit(), usage.CostUSD())
 
 	return usage, finishResult(rec, text, outDir, map[string]any{
 		"source":    "api",
@@ -402,6 +466,15 @@ func finishResult(rec *Recording, text, outDir string, extra map[string]any) err
 		"dsp":        profile,
 		"raw_output": text,
 	}
+	if rec.SpotifyID != "" {
+		result["spotify_id"] = rec.SpotifyID
+	}
+	if rec.Public != nil {
+		result["public"] = rec.Public
+	}
+	if len(rec.Onsets) > 0 {
+		result["onsets"] = rec.Onsets
+	}
 	for k, v := range extra {
 		result[k] = v
 	}
@@ -409,7 +482,7 @@ func finishResult(rec *Recording, text, outDir string, extra map[string]any) err
 	m, perr := parseSongMap(text)
 	if perr == nil {
 		shiftTimes(m, rec.OffsetS)
-		grid := chooseGrid(profile, m, gridMode)
+		grid := chooseGrid(rec.gridInputs(m), gridMode)
 		snapToBeats(m, grid.BPM, grid.PhaseMS)
 		result["song_map"] = m
 		result["grid"] = grid
@@ -490,7 +563,25 @@ func regridResults(outDir string) error {
 			fmt.Printf("%s: unreadable, skipped\n", filepath.Base(path))
 			continue
 		}
-		g := chooseGrid(&p, &m, gridMode)
+		// Results saved before onset envelopes were kept have none of
+		// these, and fall back to the DSP/Astra rule.
+		in := gridInputs{Profile: &p, Map: &m}
+		if r["onsets"] != nil {
+			json.Unmarshal(r["onsets"], &in.Onsets)
+		}
+		if r["offset_s"] != nil {
+			json.Unmarshal(r["offset_s"], &in.OnsetStartS)
+		}
+		if r["public"] != nil {
+			var pub PublicTempo
+			if json.Unmarshal(r["public"], &pub) == nil {
+				in.Public = &pub
+			}
+		}
+		if manualBPM > 0 {
+			in.Public = &PublicTempo{BPM: manualBPM, Source: "manual"}
+		}
+		g := chooseGrid(in, gridMode)
 		snapToBeats(&m, g.BPM, g.PhaseMS)
 		fmt.Printf("\n━━━ %s ━━━\n", strings.TrimSuffix(filepath.Base(path), ".json"))
 		printReport(&m, &p, g)
@@ -548,14 +639,10 @@ func probeDuration(path string) (float64, error) {
 	return d, nil
 }
 
-// dspProfile decodes up to 60 s of the song (skipping the first 30 s when the
-// song is long enough, to get past quiet intros) and runs the analyzer.
-func dspProfile(path string, dur float64) (*analyzer.TrackProfile, error) {
-	offset := 0.0
-	if dur >= 30+analyzer.TargetSeconds {
-		offset = 30
-	}
-	cmd := exec.Command("ffmpeg", "-v", "error", "-ss", fmt.Sprint(offset), "-t", "60", "-i", path,
+// decodePCM decodes a whole audio file to mono samples at the analyzer's
+// sample rate.
+func decodePCM(path string) ([]float64, error) {
+	cmd := exec.Command("ffmpeg", "-v", "error", "-i", path, "-vn",
 		"-ac", "1", "-ar", strconv.Itoa(analyzer.SampleRate), "-f", "f32le", "-")
 	raw, err := cmd.Output()
 	if err != nil {
@@ -565,9 +652,18 @@ func dspProfile(path string, dur float64) (*analyzer.TrackProfile, error) {
 	for i := range samples {
 		samples[i] = float64(math.Float32frombits(binary.LittleEndian.Uint32(raw[i*4:])))
 	}
+	return samples, nil
+}
 
-	name := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
-	return dspFromSamples(samples, name, "", int(offset*1000))
+// dspProfile runs the analyzer on up to 60 s of the song, skipping the first
+// 30 s when the song is long enough, to get past quiet intros.
+func dspProfile(samples []float64, name string) (*analyzer.TrackProfile, error) {
+	from := 0
+	if float64(len(samples))/analyzer.SampleRate >= 30+analyzer.TargetSeconds {
+		from = 30 * analyzer.SampleRate
+	}
+	to := min(len(samples), from+60*analyzer.SampleRate)
+	return dspFromSamples(samples[from:to], name, "", from*1000/analyzer.SampleRate)
 }
 
 // dspFromSamples runs the analyzer on mono 44.1 kHz samples that start
@@ -798,70 +894,153 @@ func parseTime(s string) (float64, error) {
 	return t, nil
 }
 
+// scoreWindowS is how far from a label a model moment may be and still count
+// as the same moment.
+const scoreWindowS = 2.0
+
 type Match struct {
-	Label     string  `json:"label"`
-	LabelS    float64 `json:"label_s"`
+	Label  string  `json:"label"`
+	LabelS float64 `json:"label_s"`
+	// Missed is true when no unclaimed model moment lies within the window;
+	// the Astra fields then show the nearest one for reference only.
+	Missed    bool    `json:"missed,omitempty"`
 	AstraS    float64 `json:"astra_s"`
 	AstraWhat string  `json:"astra_what"`
-	ErrorS    float64 `json:"error_s"`
+	// ErrorS is |model - label|; SignedS is model - label (positive = the
+	// model is late); SnappedSignedS is the same after beat snapping.
+	ErrorS         float64 `json:"error_s"`
+	SignedS        float64 `json:"signed_s"`
+	SnappedSignedS float64 `json:"snapped_signed_s"`
 }
 
 type Score struct {
-	Matches      []Match `json:"matches"`
-	MedianErrorS float64 `json:"median_error_s"`
-	Within1s     int     `json:"within_1s"`
-	Within2s     int     `json:"within_2s"`
-	Total        int     `json:"total"`
+	Matches []Match `json:"matches"`
+	// Total labels; Hit of them have a model moment of their own within the
+	// window, Missed don't.
+	Total  int `json:"total"`
+	Hit    int `json:"hit"`
+	Missed int `json:"missed"`
+	// Moments is how many moments the model named, and Extra how many of
+	// them matched no label. Extra only means "wrong" if the labels list
+	// every moment in the song.
+	Moments int `json:"moments"`
+	Extra   int `json:"extra"`
+	// Over the hits only, on raw (unsnapped) times unless marked.
+	MedianErrorS        float64 `json:"median_error_s"`
+	MedianSnappedErrorS float64 `json:"median_snapped_error_s"`
+	// MeanSignedS is the average of model - label: a steady lead or lag
+	// (clock offset, reaction time in the labels) shows up here.
+	MeanSignedS float64 `json:"mean_signed_s"`
+	Within05s   int     `json:"within_0_5s"`
+	Within1s    int     `json:"within_1s"`
+	Within2s    int     `json:"within_2s"`
 }
 
-// score matches each ground-truth moment to the nearest moment Astra named
-// (a section start or an event), using raw (unsnapped) times.
+func median(x []float64) float64 {
+	n := len(x)
+	if n == 0 {
+		return 0
+	}
+	x = append([]float64(nil), x...)
+	sort.Float64s(x)
+	if n%2 == 1 {
+		return x[n/2]
+	}
+	return (x[n/2-1] + x[n/2]) / 2
+}
+
+// score pairs each ground-truth moment with a model moment (a section start
+// or an event) one-to-one, closest pairs first, within scoreWindowS. One
+// model moment can't satisfy two labels, and labels left over are misses, so
+// naming more moments doesn't by itself raise the score. Call it after
+// snapToBeats: it also reports how the snapped times compare.
 func score(m *SongMap, labels []Label) Score {
 	type moment struct {
-		t    float64
-		what string
+		t, snapped float64
+		what       string
 	}
 	var moments []moment
 	for _, s := range m.Sections {
-		moments = append(moments, moment{s.StartS, "section: " + s.Label})
+		moments = append(moments, moment{s.StartS, s.SnappedS, "section: " + s.Label})
 	}
 	for _, e := range m.Events {
 		what := e.Type
 		if e.Instrument != "" {
 			what += " (" + e.Instrument + ")"
 		}
-		moments = append(moments, moment{e.TimeS, what})
+		moments = append(moments, moment{e.TimeS, e.SnappedS, what})
 	}
 
-	s := Score{Total: len(labels)}
-	if len(moments) == 0 {
-		return s
+	type pair struct {
+		l, m int
+		d    float64
 	}
-	var errs []float64
-	for _, l := range labels {
-		best := moments[0]
-		for _, mo := range moments[1:] {
-			if math.Abs(mo.t-l.TimeS) < math.Abs(best.t-l.TimeS) {
-				best = mo
+	var pairs []pair
+	for li, l := range labels {
+		for mi, mo := range moments {
+			if d := math.Abs(mo.t - l.TimeS); d <= scoreWindowS {
+				pairs = append(pairs, pair{li, mi, d})
 			}
 		}
-		e := math.Abs(best.t - l.TimeS)
-		errs = append(errs, e)
-		if e <= 1 {
-			s.Within1s++
-		}
-		if e <= 2 {
-			s.Within2s++
-		}
-		s.Matches = append(s.Matches, Match{l.Name, l.TimeS, best.t, best.what, math.Round(e*100) / 100})
 	}
-	sort.Float64s(errs)
-	if n := len(errs); n > 0 {
-		if n%2 == 1 {
-			s.MedianErrorS = errs[n/2]
-		} else {
-			s.MedianErrorS = (errs[n/2-1] + errs[n/2]) / 2
+	sort.SliceStable(pairs, func(i, j int) bool { return pairs[i].d < pairs[j].d })
+	labelTo := make([]int, len(labels))
+	for i := range labelTo {
+		labelTo[i] = -1
+	}
+	used := make([]bool, len(moments))
+	for _, p := range pairs {
+		if labelTo[p.l] < 0 && !used[p.m] {
+			labelTo[p.l], used[p.m] = p.m, true
 		}
+	}
+
+	s := Score{Total: len(labels), Moments: len(moments)}
+	var errs, snapErrs []float64
+	var signedSum float64
+	r2 := func(v float64) float64 { return math.Round(v*100) / 100 }
+	for li, l := range labels {
+		mt := Match{Label: l.Name, LabelS: l.TimeS}
+		mi := labelTo[li]
+		if mi < 0 {
+			mt.Missed = true
+			s.Missed++
+			for k, mo := range moments { // nearest, for reference
+				if mi < 0 || math.Abs(mo.t-l.TimeS) < math.Abs(moments[mi].t-l.TimeS) {
+					mi = k
+				}
+			}
+		}
+		if mi >= 0 {
+			mo := moments[mi]
+			mt.AstraS, mt.AstraWhat = mo.t, mo.what
+			mt.SignedS, mt.ErrorS = r2(mo.t-l.TimeS), r2(math.Abs(mo.t-l.TimeS))
+			mt.SnappedSignedS = r2(mo.snapped - l.TimeS)
+			if !mt.Missed {
+				e := math.Abs(mo.t - l.TimeS)
+				s.Hit++
+				errs = append(errs, e)
+				snapErrs = append(snapErrs, math.Abs(mo.snapped-l.TimeS))
+				signedSum += mo.t - l.TimeS
+				if e <= 0.5 {
+					s.Within05s++
+				}
+				if e <= 1 {
+					s.Within1s++
+				}
+				s.Within2s++
+			}
+		}
+		s.Matches = append(s.Matches, mt)
+	}
+	for _, u := range used {
+		if !u {
+			s.Extra++
+		}
+	}
+	s.MedianErrorS, s.MedianSnappedErrorS = median(errs), median(snapErrs)
+	if s.Hit > 0 {
+		s.MeanSignedS = r2(signedSum / float64(s.Hit))
 	}
 	return s
 }
@@ -881,8 +1060,8 @@ func printReport(m *SongMap, p *analyzer.TrackProfile, g Grid) {
 	fmt.Printf("\nAstra hears: %.1f BPM, %s, %s · %s · %s\n",
 		m.BPM, m.Key, m.TimeSignature, strings.Join(m.Genre, ", "), known)
 	fmt.Printf("DSP measured: %.1f BPM (confidence %.2f), %s\n", p.BPM, p.TempoConfidence, p.Key)
-	fmt.Printf("Beat grid: %.1f BPM from %s (%s); Astra's moments sit %.0f ms from its beats on average\n",
-		g.BPM, map[string]string{"dsp": "the DSP", "astra": "Astra"}[g.Source], g.Reason, g.FitMS)
+	printGrid(g)
+	fmt.Printf("Astra's moments sit %.0f ms from this grid's beats on average (agreement, not accuracy)\n", g.FitMS)
 
 	fmt.Printf("\nSections (%d)\n", len(m.Sections))
 	for _, s := range m.Sections {
@@ -903,12 +1082,39 @@ func printReport(m *SongMap, p *analyzer.TrackProfile, g Grid) {
 	}
 }
 
+// printGrid reports the chosen grid and every whole-recording fit tried.
+func printGrid(g Grid) {
+	from := map[string]string{"fit": "a fit to the whole recording", "dsp": "the DSP", "astra": "Astra"}[g.Source]
+	fmt.Printf("Beat grid: %.3f BPM, first beat at %.0f ms, from %s (%s)\n", g.BPM, g.PhaseMS, from, g.Reason)
+	for _, t := range g.Fits {
+		state := "no steady beat"
+		if t.Locked {
+			state = "locked"
+		}
+		fmt.Printf("  fit from %-10s %6.1f → %7.3f BPM, lift %4.1f, %2.0f%% of onsets on the beat: %s\n",
+			t.Prior, t.PriorBPM, t.BPM, t.Lift, t.Focus*100, state)
+	}
+}
+
 func printScore(s Score) {
 	fmt.Printf("\nAgainst your labels (%d)\n", s.Total)
 	for _, mt := range s.Matches {
-		fmt.Printf("  %7s %-16s ← Astra %7s %-24s off by %.1fs\n",
-			fmtTime(mt.LabelS), mt.Label, fmtTime(mt.AstraS), mt.AstraWhat, mt.ErrorS)
+		if mt.Missed {
+			if mt.AstraWhat == "" {
+				fmt.Printf("  %7s %-16s ← MISSED (Astra named nothing)\n", fmtTime(mt.LabelS), mt.Label)
+				continue
+			}
+			fmt.Printf("  %7s %-16s ← MISSED; nearest is %7s %s, %.1fs away\n",
+				fmtTime(mt.LabelS), mt.Label, fmtTime(mt.AstraS), mt.AstraWhat, mt.ErrorS)
+			continue
+		}
+		fmt.Printf("  %7s %-16s ← Astra %7s %-24s %+.2fs (snapped %+.2fs)\n",
+			fmtTime(mt.LabelS), mt.Label, fmtTime(mt.AstraS), mt.AstraWhat, mt.SignedS, mt.SnappedSignedS)
 	}
-	fmt.Printf("  Median error %.2fs · within 1s: %d/%d · within 2s: %d/%d\n",
-		s.MedianErrorS, s.Within1s, s.Total, s.Within2s, s.Total)
+	fmt.Printf("  Found %d of %d (missed %d) · within 0.5s: %d · within 1s: %d\n",
+		s.Hit, s.Total, s.Missed, s.Within05s, s.Within1s)
+	fmt.Printf("  Median error %.2fs raw, %.2fs after snapping · Astra runs %+.2fs against your labels on average\n",
+		s.MedianErrorS, s.MedianSnappedErrorS, s.MeanSignedS)
+	fmt.Printf("  Astra named %d moments; %d matched none of your labels (only a fault if you labeled everything)\n",
+		s.Moments, s.Extra)
 }

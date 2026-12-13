@@ -60,7 +60,41 @@ type pendingMeta struct {
 	Profile    *analyzer.TrackProfile `json:"dsp"`
 	Error      string                 `json:"error,omitempty"`
 	AudioFile  string                 `json:"audio_file,omitempty"` // ChatGPT exports: neutral MP3 name
+	SpotifyID  string                 `json:"spotify_id,omitempty"`
+	Public     *PublicTempo           `json:"public,omitempty"`
+	Onsets     Onsets                 `json:"onsets,omitempty"`
 	SavedAt    time.Time              `json:"saved_at"`
+}
+
+// metaFor gathers what must be saved beside a recording's audio.
+func metaFor(rec *Recording) pendingMeta {
+	return pendingMeta{
+		Name:       rec.Name,
+		Artist:     rec.Artist,
+		OffsetS:    rec.OffsetS,
+		DurationS:  rec.DurationS,
+		LabelsPath: rec.LabelsPath,
+		Profile:    rec.Profile,
+		SpotifyID:  rec.SpotifyID,
+		Public:     rec.Public,
+		Onsets:     rec.Onsets,
+		SavedAt:    time.Now(),
+	}
+}
+
+// recording rebuilds a Recording (without audio) from saved details.
+func (m *pendingMeta) recording() *Recording {
+	return &Recording{
+		Name:       m.Name,
+		Artist:     m.Artist,
+		Profile:    m.Profile,
+		DurationS:  m.DurationS,
+		OffsetS:    m.OffsetS,
+		LabelsPath: m.LabelsPath,
+		SpotifyID:  m.SpotifyID,
+		Public:     m.Public,
+		Onsets:     m.Onsets,
+	}
 }
 
 func pendingDir(outDir string) string { return filepath.Join(outDir, "pending") }
@@ -72,16 +106,9 @@ func savePending(outDir string, rec *Recording, cause error) (string, error) {
 		return "", err
 	}
 	base := filepath.Join(dir, resultBase(rec.Name, rec.Artist))
-	meta, err := json.MarshalIndent(pendingMeta{
-		Name:       rec.Name,
-		Artist:     rec.Artist,
-		OffsetS:    rec.OffsetS,
-		DurationS:  rec.DurationS,
-		LabelsPath: rec.LabelsPath,
-		Profile:    rec.Profile,
-		Error:      cause.Error(),
-		SavedAt:    time.Now(),
-	}, "", "  ")
+	pm := metaFor(rec)
+	pm.Error = cause.Error()
+	meta, err := json.MarshalIndent(pm, "", "  ")
 	if err != nil {
 		return "", err
 	}
@@ -128,16 +155,9 @@ func loadPending(metaPath string) (*Recording, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Recording{
-		Name:        m.Name,
-		Artist:      m.Artist,
-		MP3:         mp3,
-		Profile:     m.Profile,
-		DurationS:   m.DurationS,
-		OffsetS:     m.OffsetS,
-		LabelsPath:  m.LabelsPath,
-		PendingPath: metaPath,
-	}, nil
+	rec := m.recording()
+	rec.MP3, rec.PendingPath = mp3, metaPath
+	return rec, nil
 }
 
 func removePending(metaPath string) {

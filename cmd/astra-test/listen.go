@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,6 +34,7 @@ type SpotifyState struct {
 	Artist    string
 	PositionS float64
 	DurationS float64
+	ReadAt    time.Time // when PositionS was read (estimate)
 }
 
 const spotifyScript = `if application "Spotify" is running then
@@ -44,13 +46,49 @@ end if
 return ""`
 
 // spotifyNow asks the Spotify desktop app what it is playing. It returns
-// nil (no error) when Spotify isn't running.
+// nil (no error) when Spotify isn't running. ReadAt on the result estimates
+// when the position was read: most of the call is osascript starting up, so
+// the read falls near the end of it.
 func spotifyNow() (*SpotifyState, error) {
+	t0 := time.Now()
 	out, err := exec.Command("osascript", "-e", spotifyScript).Output()
+	t1 := time.Now()
 	if err != nil {
 		return nil, err
 	}
-	return parseSpotify(strings.TrimSpace(string(out)))
+	s, err := parseSpotify(strings.TrimSpace(string(out)))
+	if s != nil {
+		s.ReadAt = t1.Add(-t1.Sub(t0) / 4)
+	}
+	return s, err
+}
+
+// posSample is one reading of Spotify's playback position.
+type posSample struct {
+	At        time.Time
+	PositionS float64
+}
+
+// songOffset works out where in the song the recording's first sample falls,
+// from position readings taken while it played and the wall-clock time of
+// that first sample. Each reading gives its own answer; the median is used so
+// one late or jumpy reading doesn't move the whole song map, and spreadS (the
+// middle 80% of the answers) says how steady Spotify's position was.
+func songOffset(samples []posSample, recStart time.Time) (offsetS, spreadS float64) {
+	if len(samples) == 0 {
+		return 0, 0
+	}
+	offs := make([]float64, len(samples))
+	for i, p := range samples {
+		offs[i] = p.PositionS - p.At.Sub(recStart).Seconds()
+	}
+	sort.Float64s(offs)
+	n := len(offs)
+	offsetS = offs[n/2]
+	if n%2 == 0 {
+		offsetS = (offs[n/2-1] + offs[n/2]) / 2
+	}
+	return offsetS, offs[n-1-n/10] - offs[n/10]
 }
 
 func parseSpotify(s string) (*SpotifyState, error) {
@@ -82,14 +120,17 @@ func parseSpotify(s string) (*SpotifyState, error) {
 // BlackHole, and returns mono float32 little-endian PCM at the analyzer's
 // sample rate as a stream. (ffmpeg's avfoundation input drops ~10% of
 // BlackHole's audio, which squeezes the recording and inflates BPM.)
-func openCapture(want string) (io.Reader, string, func(), error) {
+//
+// latency is how long a sound takes to get from the input to this program,
+// as the device reports it: a sample handed over now was heard that long ago.
+func openCapture(want string) (r io.Reader, name string, latency time.Duration, closeFn func(), err error) {
 	if err := portaudio.Initialize(); err != nil {
-		return nil, "", nil, fmt.Errorf("PortAudio: %w", err)
+		return nil, "", 0, nil, fmt.Errorf("PortAudio: %w", err)
 	}
 	devices, err := portaudio.Devices()
 	if err != nil {
 		portaudio.Terminate()
-		return nil, "", nil, err
+		return nil, "", 0, nil, err
 	}
 	var dev *portaudio.DeviceInfo
 	var names []string
@@ -104,7 +145,7 @@ func openCapture(want string) (io.Reader, string, func(), error) {
 	}
 	if dev == nil {
 		portaudio.Terminate()
-		return nil, "", nil, fmt.Errorf("no audio input matching %q (found: %s)", want, strings.Join(names, ", "))
+		return nil, "", 0, nil, fmt.Errorf("no audio input matching %q (found: %s)", want, strings.Join(names, ", "))
 	}
 
 	channels := min(dev.MaxInputChannels, 2)
@@ -121,12 +162,15 @@ func openCapture(want string) (io.Reader, string, func(), error) {
 	}, in)
 	if err != nil {
 		portaudio.Terminate()
-		return nil, "", nil, fmt.Errorf("open %s: %w", dev.Name, err)
+		return nil, "", 0, nil, fmt.Errorf("open %s: %w", dev.Name, err)
 	}
 	if err := stream.Start(); err != nil {
 		stream.Close()
 		portaudio.Terminate()
-		return nil, "", nil, fmt.Errorf("start %s: %w", dev.Name, err)
+		return nil, "", 0, nil, fmt.Errorf("start %s: %w", dev.Name, err)
+	}
+	if info := stream.Info(); info != nil {
+		latency = info.InputLatency
 	}
 
 	pr, pw := io.Pipe()
@@ -160,14 +204,14 @@ func openCapture(want string) (io.Reader, string, func(), error) {
 		}
 	}()
 
-	closeFn := func() {
+	closeFn = func() {
 		pr.Close() // unblocks the writer goroutine
 		<-done
 		stream.Stop()
 		stream.Close()
 		portaudio.Terminate()
 	}
-	return pr, dev.Name, closeFn, nil
+	return pr, dev.Name, latency, closeFn, nil
 }
 
 // recorderConfig sets when recording starts and stops. All durations are
@@ -198,7 +242,11 @@ var defaultRecorder = recorderConfig{
 // short pre-roll, calls onStart once when sound begins, and stops when a
 // value arrives on stop (its text becomes the reason), on cancel, after
 // sustained silence, at MaxS, or at EOF. Trailing silence is trimmed.
-func recordSong(r io.Reader, cfg recorderConfig, stop <-chan string, cancel <-chan struct{}, onStart func()) ([]float64, string, error) {
+//
+// onStart is told how many samples are already in the recording when it is
+// called (the pre-roll plus the chunk that tripped the threshold), so the
+// caller can work out when the recording's first sample was heard.
+func recordSong(r io.Reader, cfg recorderConfig, stop <-chan string, cancel <-chan struct{}, onStart func(leadSamples int)) ([]float64, string, error) {
 	sr := float64(analyzer.SampleRate)
 	buf := make([]byte, cfg.ChunkFrames*4)
 	chunk := make([]float64, cfg.ChunkFrames)
@@ -231,10 +279,10 @@ func recordSong(r io.Reader, cfg recorderConfig, stop <-chan string, cancel <-ch
 		switch {
 		case !started && loud:
 			started = true
-			if onStart != nil {
-				onStart()
-			}
 			out = append(append(out, preroll...), c...)
+			if onStart != nil {
+				onStart(len(out))
+			}
 		case !started:
 			preroll = append(preroll[:0], c...)
 			waited += frames
@@ -312,7 +360,7 @@ func trimSilence(x []float64, threshold float64) []float64 {
 // skip, if set, is asked once Spotify names the song; returning true abandons
 // the recording (the song is already mapped) and returns errAlreadyMapped.
 func listenRecording(device string, useSpotify bool, skip func(name, artist string) bool) (*Recording, error) {
-	pipe, devName, closeCapture, err := openCapture(device)
+	pipe, devName, inputLatency, closeCapture, err := openCapture(device)
 	if err != nil {
 		return nil, err
 	}
@@ -345,18 +393,28 @@ func listenRecording(device string, useSpotify bool, skip func(name, artist stri
 	fmt.Println("Press Enter to stop early and analyze, Ctrl+C to quit without sending.")
 
 	// Spotify alignment: start is the Spotify state once it is playing, and
-	// offset is where in the song the recording's first sample falls. When
-	// room noise starts the recording before the song, offset is negative.
+	// positions are its playback-position readings while the song records.
+	// recStart is the wall-clock moment the recording's first sample was
+	// heard: now, less the samples already recorded, less the input's own
+	// latency. (Taking "now" instead put every time in the song map about a
+	// quarter of a second late.)
 	var (
 		mu        sync.Mutex
 		start     *SpotifyState
-		offset    float64
+		positions []posSample
 		startedAt time.Time
+		recStart  time.Time
 	)
+	addPosition := func(s *SpotifyState) {
+		mu.Lock()
+		positions = append(positions, posSample{At: s.ReadAt, PositionS: s.PositionS})
+		mu.Unlock()
+	}
 	recDone := make(chan struct{})
 	defer close(recDone)
-	onStart := func() {
+	onStart := func(leadSamples int) {
 		startedAt = time.Now()
+		recStart = startedAt.Add(-time.Duration(float64(leadSamples)/analyzer.SampleRate*float64(time.Second)) - inputLatency)
 		if !useSpotify {
 			fmt.Println("● Recording")
 			return
@@ -374,14 +432,14 @@ func listenRecording(device string, useSpotify bool, skip func(name, artist stri
 				if s.State == "playing" {
 					mu.Lock()
 					start = s
-					offset = s.PositionS - time.Since(startedAt).Seconds()
 					mu.Unlock()
+					addPosition(s)
 					fmt.Printf("  Song: “%s” by %s (%s into the track)\n", s.Name, s.Artist, fmtTime(s.PositionS))
 					if skip != nil && skip(s.Name, s.Artist) {
 						stop <- reasonAlreadyMapped
 						return
 					}
-					watchSpotify(s.ID, stop)
+					watchSpotify(s.ID, stop, addPosition)
 					return
 				}
 				select {
@@ -428,13 +486,21 @@ func listenRecording(device string, useSpotify bool, skip func(name, artist stri
 	}
 
 	mu.Lock()
-	st, off := start, offset
+	st := start
+	off, spread := songOffset(positions, recStart)
+	nPos := len(positions)
 	mu.Unlock()
 
 	rec := &Recording{Name: "recording-" + startedAt.Format("2006-01-02-150405")}
 	if st != nil {
 		rec.Name = st.Name
 		rec.Artist = st.Artist
+		rec.SpotifyID = spotifyTrackID(st.ID)
+		fmt.Printf("Song clock: set from %d Spotify position readings that agree within %.0f ms (input latency %.0f ms).\n",
+			nPos, spread*1000, inputLatency.Seconds()*1000)
+		if spread > 0.25 {
+			fmt.Println("  That spread is wide: Spotify's position was jumpy (or the song was scrubbed), so times may be off by that much.")
+		}
 		// Drop audio recorded before the song began (room noise), keeping
 		// a quarter second so the first beat isn't clipped.
 		if lead := -off - 0.25; lead > 0 {
@@ -475,6 +541,7 @@ func listenRecording(device string, useSpotify bool, skip func(name, artist stri
 	if err != nil {
 		return nil, fmt.Errorf("DSP analysis: %w", err)
 	}
+	rec.Onsets = analyzer.OnsetEnvelope(samples)
 	if rec.MP3, err = encodeSamplesMP3(samples); err != nil {
 		return nil, err
 	}
@@ -482,9 +549,10 @@ func listenRecording(device string, useSpotify bool, skip func(name, artist stri
 }
 
 // watchSpotify polls once a second and sends a stop reason when the track
-// changes or stays paused for two polls. It exits quietly if Spotify stops
+// changes or stays paused for two polls. Each reading taken while the song
+// plays is passed to onPosition. It exits quietly if Spotify stops
 // answering, leaving silence detection and Enter as the stop signals.
-func watchSpotify(id string, stop chan<- string) {
+func watchSpotify(id string, stop chan<- string, onPosition func(*SpotifyState)) {
 	paused := 0
 	for range time.Tick(time.Second) {
 		s, err := spotifyNow()
@@ -502,6 +570,9 @@ func watchSpotify(id string, stop chan<- string) {
 			}
 		} else {
 			paused = 0
+			if onPosition != nil {
+				onPosition(s)
+			}
 		}
 	}
 }

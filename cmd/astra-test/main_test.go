@@ -26,7 +26,9 @@ func TestAnalyzeRequestAndResponse(t *testing.T) {
 				{"type": "reasoning", "content": []},
 				{"type": "message", "content": [{"type": "output_text", "text": "{\"bpm\": 120}"}]}
 			],
-			"usage": {"input_tokens": 2400, "output_tokens": 1000}
+			"usage": {"input_tokens": 2400, "output_tokens": 1000,
+				"input_tokens_details": {"cached_tokens": 0, "some_future_field": {"nested": true}},
+				"output_tokens_details": {"reasoning_tokens": 640}}
 		}`))
 	}))
 	defer srv.Close()
@@ -44,6 +46,17 @@ func TestAnalyzeRequestAndResponse(t *testing.T) {
 	}
 	if want := 2400.0/1e6*8 + 1000.0/1e6*40; math.Abs(usage.CostUSD()-want) > 1e-9 {
 		t.Errorf("cost = %v, want %v", usage.CostUSD(), want)
+	}
+	// Thinking tokens are split out, and an unexpected field in the
+	// breakdown doesn't break parsing.
+	if n, ok := usage.ReasoningTokens(); !ok || n != 640 {
+		t.Errorf("reasoning tokens = %d, %v", n, ok)
+	}
+	if got := usage.outputSplit(); got != "1000 out tokens (640 thinking + 360 reply)" {
+		t.Errorf("outputSplit = %q", got)
+	}
+	if _, ok := (Usage{OutputTokens: 5}).ReasoningTokens(); ok {
+		t.Error("no breakdown should mean not ok")
 	}
 
 	if got["model"] != "gpt-6.3-astra" {
@@ -155,19 +168,57 @@ func TestReadLabelsAndScore(t *testing.T) {
 		t.Fatalf("labels = %+v", labels)
 	}
 
+	// Labels: kick in at 16, first drop at 64.5, breakdown at 120.
 	m := &SongMap{
 		Sections: []Section{{StartS: 0, Label: "intro"}, {StartS: 65, Label: "drop"}, {StartS: 123, Label: "breakdown"}},
 		Events:   []Event{{TimeS: 16.4, Type: "instrument_in", Instrument: "kick"}},
 	}
+	snapToBeats(m, 120, 0) // beats every 0.5 s
 	s := score(m, labels)
-	if s.Total != 3 || s.Within1s != 2 || s.Within2s != 2 {
+	// The breakdown is 3 s out: outside the window, so a miss, not a match.
+	if s.Total != 3 || s.Hit != 2 || s.Missed != 1 || s.Within05s != 2 || s.Within1s != 2 {
 		t.Errorf("score = %+v", s)
 	}
-	if math.Abs(s.MedianErrorS-0.5) > 1e-9 {
-		t.Errorf("median = %v, want 0.5", s.MedianErrorS)
+	// Four moments named; intro and the late breakdown matched no label.
+	if s.Moments != 4 || s.Extra != 2 {
+		t.Errorf("moments/extra = %d/%d, want 4/2", s.Moments, s.Extra)
 	}
-	if s.Matches[0].AstraWhat != "instrument_in (kick)" {
+	// Hits are 0.4 and 0.5 s late; snapping moves them to 16.5 and 65.0.
+	if math.Abs(s.MedianErrorS-0.45) > 1e-9 || math.Abs(s.MeanSignedS-0.45) > 1e-9 || math.Abs(s.MedianSnappedErrorS-0.5) > 1e-9 {
+		t.Errorf("median %v, mean signed %v, snapped median %v", s.MedianErrorS, s.MeanSignedS, s.MedianSnappedErrorS)
+	}
+	if s.Matches[0].AstraWhat != "instrument_in (kick)" || s.Matches[0].SignedS != 0.4 {
 		t.Errorf("match = %+v", s.Matches[0])
+	}
+	if miss := s.Matches[2]; !miss.Missed || miss.AstraWhat != "section: breakdown" || miss.ErrorS != 3 {
+		t.Errorf("miss = %+v", miss)
+	}
+}
+
+func TestScoreIsOneToOne(t *testing.T) {
+	// Two labels half a second apart and one model moment between them:
+	// it can stand for only one of them. The old nearest-moment score
+	// counted both as found.
+	labels := []Label{{TimeS: 30, Name: "snare"}, {TimeS: 30.5, Name: "drop"}}
+	one := &SongMap{Events: []Event{{TimeS: 30.3, Type: "drop"}}}
+	if s := score(one, labels); s.Hit != 1 || s.Missed != 1 || !s.Matches[0].Missed || s.Matches[1].Missed {
+		t.Errorf("one moment: %+v", s)
+	}
+
+	// Spraying moments everywhere finds every label but shows as extras,
+	// and each label still gets its own closest moment.
+	spam := &SongMap{}
+	for x := 0.0; x < 60; x += 0.25 {
+		spam.Events = append(spam.Events, Event{TimeS: x, Type: "impact"})
+	}
+	s := score(spam, labels)
+	if s.Hit != 2 || s.Extra != len(spam.Events)-2 || s.MedianErrorS != 0 {
+		t.Errorf("spam: hit %d extra %d median %v", s.Hit, s.Extra, s.MedianErrorS)
+	}
+
+	// Nothing named at all.
+	if s := score(&SongMap{}, labels); s.Hit != 0 || s.Missed != 2 || s.Matches[0].AstraWhat != "" {
+		t.Errorf("empty map: %+v", s)
 	}
 }
 

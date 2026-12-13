@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"time"
 )
 
 // exportMode is set from -export.
@@ -63,16 +62,9 @@ func saveExport(outDir string, rec *Recording, prompt string) error {
 		audio = filepath.Base(old.AudioFile) // re-export of the same song: reuse its name
 	}
 	f := exportFiles{Base: b, MP3: filepath.Join(dir, audio), Prompt: b + ".prompt.txt", Meta: b + ".meta.json", Reply: b + ".reply.txt"}
-	meta, err := json.MarshalIndent(pendingMeta{
-		AudioFile:  audio,
-		Name:       rec.Name,
-		Artist:     rec.Artist,
-		OffsetS:    rec.OffsetS,
-		DurationS:  rec.DurationS,
-		LabelsPath: rec.LabelsPath,
-		Profile:    rec.Profile,
-		SavedAt:    time.Now(),
-	}, "", "  ")
+	pm := metaFor(rec)
+	pm.AudioFile = audio
+	meta, err := json.MarshalIndent(pm, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -194,12 +186,5 @@ func recordingFromMeta(metaPath string) (*Recording, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Recording{
-		Name:       m.Name,
-		Artist:     m.Artist,
-		Profile:    m.Profile,
-		DurationS:  m.DurationS,
-		OffsetS:    m.OffsetS,
-		LabelsPath: m.LabelsPath,
-	}, nil
+	return m.recording(), nil
 }
