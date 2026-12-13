@@ -161,8 +161,10 @@ func main() {
 	force := flag.Bool("force", false, "analyze songs again even if they already have a song map")
 	flag.StringVar(&gridMode, "grid", "auto", "beat grid to snap to: auto (DSP unless its confidence is low and it disagrees with Astra), dsp, or astra")
 	regrid := flag.Bool("regrid", false, "re-snap existing results in <out> to the beat grid (no API calls)")
+	flag.BoolVar(&exportMode, "export", false, "with -listen or files: save the MP3 and a prompt for ChatGPT instead of calling the API")
+	doImport := flag.Bool("import", false, "finish ChatGPT exports from their reply (.reply.txt or clipboard); optional song name filter as argument")
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "usage: astra-test [flags] song.mp3 [song2.m4a ...]\n       astra-test [flags] -listen\n       astra-test [flags] -retry\n       astra-test [flags] -regrid\n\n")
+		fmt.Fprintf(os.Stderr, "usage: astra-test [flags] song.mp3 [song2.m4a ...]\n       astra-test [flags] -listen [-export]\n       astra-test [flags] -retry\n       astra-test [flags] -regrid\n       astra-test [flags] -import [song name]\n\n")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -172,13 +174,14 @@ func main() {
 		fmt.Fprintln(os.Stderr, "-grid must be auto, dsp or astra")
 		os.Exit(2)
 	}
+	hasFiles := flag.NArg() > 0 && !*doImport
 	modes := 0
-	for _, on := range []bool{*listen, *retry, *regrid, flag.NArg() > 0} {
+	for _, on := range []bool{*listen, *retry, *regrid, *doImport, hasFiles} {
 		if on {
 			modes++
 		}
 	}
-	if modes != 1 {
+	if modes != 1 || (exportMode && !*listen && !hasFiles) || (*doImport && flag.NArg() > 1) {
 		flag.Usage()
 		os.Exit(2)
 	}
@@ -190,12 +193,21 @@ func main() {
 		}
 		return
 	}
+	if *doImport {
+		n, err := importExports(*outDir, flag.Arg(0))
+		fmt.Printf("\nImported %d song(s).\n", n)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	apiKey := os.Getenv("OPENAI_API_KEY")
 	if apiKey == "" {
 		apiKey = envFileValue(".env", "OPENAI_API_KEY")
 	}
-	if apiKey == "" && !*dryRun {
+	if apiKey == "" && !*dryRun && !exportMode {
 		fmt.Fprintln(os.Stderr, "OPENAI_API_KEY is not set. Export it, or put OPENAI_API_KEY=... in a .env file here (or pass -dry-run).")
 		os.Exit(2)
 	}
@@ -268,7 +280,7 @@ func main() {
 			return fileRecording(path)
 		})
 	}
-	if !*dryRun {
+	if !*dryRun && !exportMode {
 		fmt.Printf("\nTotal: %d input + %d output tokens ≈ $%.3f (approx. prices)\n",
 			total.InputTokens, total.OutputTokens, total.CostUSD())
 	}
@@ -330,11 +342,9 @@ func analyzeRecording(c *Client, rec *Recording, outDir string, dryRun, hint boo
 		fmt.Println("Dry run: skipping Astra.")
 		return Usage{}, nil
 	}
-
-	prompt := "Map this recording."
-	if hint {
-		prompt += fmt.Sprintf(" A DSP beat tracker measured %.1f BPM and key %s; use these only if they match what you hear.",
-			profile.BPM, profile.Key)
+	prompt := buildPrompt(profile, hint)
+	if exportMode {
+		return Usage{}, saveExport(outDir, rec, prompt)
 	}
 
 	fmt.Printf("Asking %s (effort %s)… ", c.Model, c.Effort)
@@ -358,17 +368,41 @@ func analyzeRecording(c *Client, rec *Recording, outDir string, dryRun, hint boo
 	fmt.Printf("done in %s · %d in / %d out tokens ≈ $%.3f\n",
 		elapsed.Round(time.Second), usage.InputTokens, usage.OutputTokens, usage.CostUSD())
 
+	return usage, finishResult(rec, text, outDir, map[string]any{
+		"source":    "api",
+		"model":     c.Model,
+		"effort":    c.Effort,
+		"hint":      hint,
+		"elapsed_s": elapsed.Seconds(),
+		"usage":     usage,
+	})
+}
+
+// buildPrompt is the per-recording request sent after the instructions.
+func buildPrompt(profile *analyzer.TrackProfile, hint bool) string {
+	prompt := "Map this recording."
+	if hint {
+		prompt += fmt.Sprintf(" A DSP beat tracker measured %.1f BPM and key %s; use these only if they match what you hear.",
+			profile.BPM, profile.Key)
+	}
+	return prompt
+}
+
+// finishResult turns a model reply into a saved result: it parses the song
+// map, moves it onto the song's clock, snaps it to the beat grid, scores it
+// against any labels, prints the report and writes the results file. extra
+// is merged into the file (source, model, usage, ...).
+func finishResult(rec *Recording, text, outDir string, extra map[string]any) error {
+	profile := rec.Profile
 	result := map[string]any{
 		"track":      rec.Name,
 		"artist":     rec.Artist,
 		"offset_s":   rec.OffsetS,
-		"model":      c.Model,
-		"effort":     c.Effort,
-		"hint":       hint,
-		"elapsed_s":  elapsed.Seconds(),
-		"usage":      usage,
 		"dsp":        profile,
 		"raw_output": text,
+	}
+	for k, v := range extra {
+		result[k] = v
 	}
 
 	m, perr := parseSongMap(text)
@@ -400,9 +434,9 @@ func analyzeRecording(c *Client, rec *Recording, outDir string, dryRun, hint boo
 		}
 	}
 	if perr != nil {
-		return usage, fmt.Errorf("could not parse Astra's reply (raw text saved): %w", perr)
+		return fmt.Errorf("could not parse the reply (raw text saved): %w", perr)
 	}
-	return usage, nil
+	return nil
 }
 
 // shiftTimes moves every time from recording time to song time.

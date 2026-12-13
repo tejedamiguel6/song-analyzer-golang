@@ -58,7 +58,7 @@ type pendingMeta struct {
 	DurationS  float64                `json:"duration_s"`
 	LabelsPath string                 `json:"labels_path,omitempty"`
 	Profile    *analyzer.TrackProfile `json:"dsp"`
-	Error      string                 `json:"error"`
+	Error      string                 `json:"error,omitempty"`
 	SavedAt    time.Time              `json:"saved_at"`
 }
 
@@ -101,8 +101,8 @@ func listPending(outDir string) ([]string, error) {
 	return paths, err
 }
 
-// loadPending turns a saved recording back into a Recording.
-func loadPending(metaPath string) (*Recording, error) {
+// readMeta loads the details saved next to a kept or exported recording.
+func readMeta(metaPath string) (*pendingMeta, error) {
 	b, err := os.ReadFile(metaPath)
 	if err != nil {
 		return nil, err
@@ -113,6 +113,15 @@ func loadPending(metaPath string) (*Recording, error) {
 	}
 	if m.Profile == nil {
 		return nil, fmt.Errorf("%s: no DSP profile saved", filepath.Base(metaPath))
+	}
+	return &m, nil
+}
+
+// loadPending turns a saved recording back into a Recording.
+func loadPending(metaPath string) (*Recording, error) {
+	m, err := readMeta(metaPath)
+	if err != nil {
+		return nil, err
 	}
 	mp3, err := os.ReadFile(strings.TrimSuffix(metaPath, ".json") + ".mp3")
 	if err != nil {
