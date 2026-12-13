@@ -1,0 +1,374 @@
+package main
+
+// Listen mode: record one song as it plays (Spotify → BlackHole) instead of
+// reading a file. The audio stays in memory and is never written to disk.
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"os/exec"
+	"os/signal"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	analyzer "github.com/tejedamiguel6/song-analyzer-golang"
+)
+
+var errCanceled = errors.New("canceled")
+
+// SpotifyState is what the Spotify desktop app reports over AppleScript.
+type SpotifyState struct {
+	State     string // "playing", "paused", "stopped"
+	ID        string
+	Name      string
+	Artist    string
+	PositionS float64
+	DurationS float64
+}
+
+const spotifyScript = `if application "Spotify" is running then
+	tell application "Spotify"
+		set d to "|"
+		return (player state as string) & d & (id of current track) & d & (name of current track) & d & (artist of current track) & d & (player position as string) & d & (duration of current track as string)
+	end tell
+end if
+return ""`
+
+// spotifyNow asks the Spotify desktop app what it is playing. It returns
+// nil (no error) when Spotify isn't running.
+func spotifyNow() (*SpotifyState, error) {
+	out, err := exec.Command("osascript", "-e", spotifyScript).Output()
+	if err != nil {
+		return nil, err
+	}
+	return parseSpotify(strings.TrimSpace(string(out)))
+}
+
+func parseSpotify(s string) (*SpotifyState, error) {
+	if s == "" {
+		return nil, nil
+	}
+	f := strings.Split(s, "|")
+	if len(f) < 6 {
+		return nil, fmt.Errorf("unexpected Spotify reply %q", s)
+	}
+	// Track names may contain "|": the first two and last two fields are fixed.
+	n := len(f)
+	num := func(v string) float64 {
+		x, _ := strconv.ParseFloat(strings.ReplaceAll(strings.TrimSpace(v), ",", "."), 64)
+		return x
+	}
+	return &SpotifyState{
+		State:     f[0],
+		ID:        f[1],
+		Name:      strings.Join(f[2:n-3], "|"),
+		Artist:    f[n-3],
+		PositionS: num(f[n-2]),
+		DurationS: num(f[n-1]) / 1000, // Spotify reports duration in ms
+	}, nil
+}
+
+var avDeviceRe = regexp.MustCompile(`\[(\d+)\] (.+)$`)
+
+// findAudioDevice returns the avfoundation index of the first audio input
+// whose name contains want (case-insensitive), plus the names it saw.
+func findAudioDevice(listing, want string) (int, []string) {
+	inAudio := false
+	var names []string
+	idx := -1
+	for _, line := range strings.Split(listing, "\n") {
+		if strings.Contains(line, "audio devices:") {
+			inAudio = true
+			continue
+		}
+		if !inAudio {
+			continue
+		}
+		m := avDeviceRe.FindStringSubmatch(strings.TrimSpace(line))
+		if m == nil {
+			continue
+		}
+		names = append(names, m[2])
+		if idx < 0 && strings.Contains(strings.ToLower(m[2]), strings.ToLower(want)) {
+			idx, _ = strconv.Atoi(m[1])
+		}
+	}
+	return idx, names
+}
+
+func lookupAudioDevice(want string) (int, error) {
+	// Listing always "fails" with no input; the device list is on stderr.
+	out, _ := exec.Command("ffmpeg", "-hide_banner", "-f", "avfoundation", "-list_devices", "true", "-i", "").CombinedOutput()
+	idx, names := findAudioDevice(string(out), want)
+	if idx < 0 {
+		return 0, fmt.Errorf("no audio input matching %q (found: %s)", want, strings.Join(names, ", "))
+	}
+	return idx, nil
+}
+
+// recorderConfig sets when recording starts and stops. All durations are
+// measured in audio time, so the logic is deterministic in tests.
+type recorderConfig struct {
+	Threshold   float64 // RMS level that counts as sound (≈ -50 dBFS)
+	WaitS       float64 // give up if no sound arrives within this long
+	SilenceS    float64 // stop after this much continuous silence…
+	MinS        float64 // …but only once at least this much is recorded
+	MaxS        float64 // hard cap (Astra's 20-minute limit)
+	ChunkFrames int     // samples per read (0.1 s)
+}
+
+var defaultRecorder = recorderConfig{
+	Threshold:   0.003,
+	WaitS:       120,
+	SilenceS:    5,
+	MinS:        30,
+	MaxS:        maxDurationSec,
+	ChunkFrames: analyzer.SampleRate / 10,
+}
+
+// recordSong reads mono float32 PCM from r. It waits for sound, keeps a
+// short pre-roll, calls onStart once when sound begins, and stops when a
+// value arrives on stop (its text becomes the reason), on cancel, after
+// sustained silence, at MaxS, or at EOF. Trailing silence is trimmed.
+func recordSong(r io.Reader, cfg recorderConfig, stop <-chan string, cancel <-chan struct{}, onStart func()) ([]float64, string, error) {
+	sr := float64(analyzer.SampleRate)
+	buf := make([]byte, cfg.ChunkFrames*4)
+	chunk := make([]float64, cfg.ChunkFrames)
+
+	var out, preroll []float64
+	started := false
+	waited, silent := 0, 0 // in samples
+	for {
+		select {
+		case <-cancel:
+			return nil, "", errCanceled
+		case reason := <-stop:
+			if !started {
+				return nil, "", fmt.Errorf("stopped before any sound arrived")
+			}
+			return trimSilence(out, cfg.Threshold), reason, nil
+		default:
+		}
+
+		n, err := io.ReadFull(r, buf)
+		frames := n / 4
+		for i := 0; i < frames; i++ {
+			chunk[i] = float64(math.Float32frombits(binary.LittleEndian.Uint32(buf[i*4:])))
+		}
+		c := chunk[:frames]
+		loud := rms(c) >= cfg.Threshold
+
+		switch {
+		case !started && loud:
+			started = true
+			if onStart != nil {
+				onStart()
+			}
+			out = append(append(out, preroll...), c...)
+		case !started:
+			preroll = append(preroll[:0], c...)
+			waited += frames
+			if float64(waited)/sr >= cfg.WaitS {
+				return nil, "", fmt.Errorf("no sound for %.0fs", cfg.WaitS)
+			}
+		default:
+			out = append(out, c...)
+			if loud {
+				silent = 0
+			} else {
+				silent += frames
+			}
+		}
+
+		if started {
+			if float64(silent)/sr >= cfg.SilenceS && float64(len(out))/sr >= cfg.MinS {
+				return trimSilence(out, cfg.Threshold), "silence", nil
+			}
+			if float64(len(out))/sr >= cfg.MaxS {
+				return out, "20-minute limit", nil
+			}
+		}
+		if err != nil { // EOF or short read: the input ended
+			if !started {
+				return nil, "", fmt.Errorf("audio input ended before any sound")
+			}
+			return trimSilence(out, cfg.Threshold), "input ended", nil
+		}
+	}
+}
+
+func rms(x []float64) float64 {
+	if len(x) == 0 {
+		return 0
+	}
+	var s float64
+	for _, v := range x {
+		s += v * v
+	}
+	return math.Sqrt(s / float64(len(x)))
+}
+
+// trimSilence drops trailing 0.1 s blocks that are below the threshold.
+func trimSilence(x []float64, threshold float64) []float64 {
+	block := analyzer.SampleRate / 10
+	end := len(x)
+	for end > 0 {
+		start := max(0, end-block)
+		if rms(x[start:end]) >= threshold {
+			break
+		}
+		end = start
+	}
+	return x[:end]
+}
+
+// listenRecording records one song from the named input device and turns it
+// into a Recording whose times are in the song's own clock when Spotify can
+// tell us where playback was when recording began.
+func listenRecording(device string) (*Recording, error) {
+	idx, err := lookupAudioDevice(device)
+	if err != nil {
+		return nil, err
+	}
+
+	cmd := exec.Command("ffmpeg", "-v", "error", "-f", "avfoundation", "-i", fmt.Sprintf(":%d", idx),
+		"-ac", "1", "-ar", strconv.Itoa(analyzer.SampleRate), "-f", "f32le", "-")
+	cmd.Stderr = os.Stderr
+	pipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("start recording: %w", err)
+	}
+	defer func() {
+		cmd.Process.Kill()
+		cmd.Wait()
+	}()
+
+	stop := make(chan string, 4)
+	cancel := make(chan struct{})
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt)
+	defer signal.Stop(sig)
+	go func() {
+		if _, ok := <-sig; ok {
+			close(cancel)
+		}
+	}()
+	go func() {
+		bufio.NewReader(os.Stdin).ReadString('\n')
+		stop <- "you pressed Enter"
+	}()
+
+	fmt.Println("Listening on BlackHole. Play a song in Spotify from the start.")
+	fmt.Println("Recording stops when the track changes or pauses, or after 5 s of silence.")
+	fmt.Println("Press Enter to stop early and analyze, Ctrl+C to quit without sending.")
+
+	var start *SpotifyState
+	var startedAt time.Time
+	onStart := func() {
+		startedAt = time.Now()
+		if s, err := spotifyNow(); err == nil && s != nil && s.State == "playing" {
+			start = s
+			fmt.Printf("● Recording “%s” by %s (from %s into the track)\n", s.Name, s.Artist, fmtTime(s.PositionS))
+			go watchSpotify(s.ID, stop)
+		} else {
+			fmt.Println("● Recording (Spotify app not detected; will stop on silence or Enter)")
+		}
+	}
+
+	samples, reason, err := recordSong(pipe, defaultRecorder, stop, cancel, onStart)
+	if err != nil {
+		if errors.Is(err, errCanceled) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w. Is your Mac's sound output going to BlackHole (e.g. a Multi-Output Device)?", err)
+	}
+	dur := float64(len(samples)) / analyzer.SampleRate
+	fmt.Printf("■ Stopped (%s) after %s\n", reason, fmtTime(dur))
+	if dur < analyzer.MinSeconds {
+		return nil, fmt.Errorf("only %.0fs recorded; need at least %.0fs", dur, analyzer.MinSeconds)
+	}
+
+	rec := &Recording{
+		Name:      "recording-" + startedAt.Format("2006-01-02-150405"),
+		DurationS: dur,
+	}
+	if start != nil {
+		rec.Name = start.Name
+		rec.Artist = start.Artist
+		rec.OffsetS = start.PositionS
+		if start.PositionS > 2 {
+			fmt.Printf("Note: recording began %s into the song, so Astra won't hear the start.\n", fmtTime(start.PositionS))
+		}
+		if missed := start.DurationS - (start.PositionS + dur); missed > 5 {
+			fmt.Printf("Note: recording ended %s before the song did.\n", fmtTime(missed))
+		}
+	}
+
+	// DSP on 60 s from 30 s in (or from the start if the recording is short).
+	from := 0
+	if dur >= 30+analyzer.TargetSeconds {
+		from = 30 * analyzer.SampleRate
+	}
+	to := min(len(samples), from+60*analyzer.SampleRate)
+	rec.Profile, err = dspFromSamples(samples[from:to], rec.Name, rec.Artist,
+		int((rec.OffsetS+float64(from)/analyzer.SampleRate)*1000))
+	if err != nil {
+		return nil, fmt.Errorf("DSP analysis: %w", err)
+	}
+	if rec.MP3, err = encodeSamplesMP3(samples); err != nil {
+		return nil, err
+	}
+	return rec, nil
+}
+
+// watchSpotify polls once a second and sends a stop reason when the track
+// changes or stays paused for two polls. It exits quietly if Spotify stops
+// answering, leaving silence detection and Enter as the stop signals.
+func watchSpotify(id string, stop chan<- string) {
+	paused := 0
+	for range time.Tick(time.Second) {
+		s, err := spotifyNow()
+		if err != nil || s == nil {
+			return
+		}
+		if s.ID != id {
+			stop <- "track changed"
+			return
+		}
+		if s.State != "playing" {
+			if paused++; paused >= 2 {
+				stop <- "Spotify paused"
+				return
+			}
+		} else {
+			paused = 0
+		}
+	}
+}
+
+// encodeSamplesMP3 pipes in-memory PCM through ffmpeg to a mono MP3.
+func encodeSamplesMP3(samples []float64) ([]byte, error) {
+	raw := make([]byte, len(samples)*4)
+	for i, v := range samples {
+		binary.LittleEndian.PutUint32(raw[i*4:], math.Float32bits(float32(v)))
+	}
+	cmd := exec.Command("ffmpeg", "-v", "error", "-f", "f32le", "-ar", strconv.Itoa(analyzer.SampleRate),
+		"-ac", "1", "-i", "-", "-b:a", "128k", "-f", "mp3", "-")
+	cmd.Stdin = bytes.NewReader(raw)
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("ffmpeg encode: %w", err)
+	}
+	return out, nil
+}

@@ -8,10 +8,16 @@
 // Usage:
 //
 //	export OPENAI_API_KEY=...
-//	go run ./cmd/astra-test song1.mp3 song2.m4a
+//	go run ./cmd/astra-test song1.mp3 song2.m4a   # from files
+//	go run ./cmd/astra-test -listen               # record what Spotify plays
+//
+// Listen mode records one song through BlackHole while it plays, keeps the
+// audio in memory only, and uses the Spotify desktop app (via AppleScript)
+// to name the song and put every timestamp on the song's own clock.
 //
 // Optional ground truth: next to song1.mp3, create song1.labels.txt with one
 // moment per line, e.g. "1:04.5 drop" or "64.5 drop" (# starts a comment).
+// In listen mode, pass it with -labels.
 //
 // Requires ffmpeg and ffprobe on PATH.
 package main
@@ -145,12 +151,15 @@ func main() {
 	outDir := flag.String("out", "astra-results", "directory for JSON results")
 	dryRun := flag.Bool("dry-run", false, "decode and run DSP only; do not call the API")
 	hint := flag.Bool("hint", false, "tell Astra the DSP-measured BPM and key (off = blind test)")
+	listen := flag.Bool("listen", false, "record one song from Spotify through BlackHole instead of reading files")
+	device := flag.String("device", "BlackHole", "audio input to record from in -listen mode (name or part of it)")
+	labels := flag.String("labels", "", "ground-truth timings file for -listen mode")
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "usage: astra-test [flags] song.mp3 [song2.m4a ...]\n\n")
+		fmt.Fprintf(os.Stderr, "usage: astra-test [flags] song.mp3 [song2.m4a ...]\n       astra-test [flags] -listen\n\n")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
-	if flag.NArg() == 0 {
+	if *listen == (flag.NArg() > 0) {
 		flag.Usage()
 		os.Exit(2)
 	}
@@ -175,14 +184,35 @@ func main() {
 
 	var total Usage
 	failed := 0
-	for _, path := range flag.Args() {
-		u, err := runSong(client, path, *outDir, *dryRun, *hint)
-		total.InputTokens += u.InputTokens
-		total.OutputTokens += u.OutputTokens
+	run := func(label string, load func() (*Recording, error)) {
+		fmt.Printf("\n━━━ %s ━━━\n", label)
+		rec, err := load()
+		if err == nil {
+			var u Usage
+			u, err = analyzeRecording(client, rec, *outDir, *dryRun, *hint)
+			total.InputTokens += u.InputTokens
+			total.OutputTokens += u.OutputTokens
+		}
+		if errors.Is(err, errCanceled) {
+			fmt.Println("\nCanceled; nothing was sent.")
+			os.Exit(130)
+		}
 		if err != nil {
 			failed++
-			fmt.Fprintf(os.Stderr, "\n%s: %v\n", filepath.Base(path), err)
+			fmt.Fprintf(os.Stderr, "\n%s: %v\n", label, err)
 		}
+	}
+	if *listen {
+		run("listening", func() (*Recording, error) {
+			rec, err := listenRecording(*device)
+			if rec != nil {
+				rec.LabelsPath = *labels
+			}
+			return rec, err
+		})
+	}
+	for _, path := range flag.Args() {
+		run(filepath.Base(path), func() (*Recording, error) { return fileRecording(path) })
 	}
 	if !*dryRun {
 		fmt.Printf("\nTotal: %d input + %d output tokens ≈ $%.3f (approx. prices)\n",
@@ -193,33 +223,51 @@ func main() {
 	}
 }
 
-func runSong(c *Client, path, outDir string, dryRun, hint bool) (Usage, error) {
-	name := filepath.Base(path)
-	fmt.Printf("\n━━━ %s ━━━\n", name)
+// Recording is one song ready to send, from a file or from listen mode.
+type Recording struct {
+	Name, Artist string
+	MP3          []byte
+	Profile      *analyzer.TrackProfile
+	DurationS    float64
+	// OffsetS is where in the song the recording begins; it is added to
+	// Astra's times so everything is on the song's own clock.
+	OffsetS    float64
+	LabelsPath string
+}
 
+func fileRecording(path string) (*Recording, error) {
 	dur, err := probeDuration(path)
 	if err != nil {
-		return Usage{}, err
+		return nil, err
 	}
 	if dur > maxDurationSec {
-		return Usage{}, fmt.Errorf("%.0fs long; Astra accepts at most %d minutes", dur, maxDurationSec/60)
+		return nil, fmt.Errorf("%.0fs long; Astra accepts at most %d minutes", dur, maxDurationSec/60)
 	}
-
 	profile, err := dspProfile(path, dur)
 	if err != nil {
-		return Usage{}, fmt.Errorf("DSP analysis: %w", err)
+		return nil, fmt.Errorf("DSP analysis: %w", err)
 	}
-	fmt.Printf("Duration %s · DSP: %.1f BPM (conf %.2f), %s, beat phase %.0f ms\n",
-		fmtTime(dur), profile.BPM, profile.TempoConfidence, profile.Key, profile.BeatPhaseMS)
-
 	audio, err := encodeMP3(path)
 	if err != nil {
-		return Usage{}, err
+		return nil, err
 	}
-	if len(audio) > maxInlineBytes {
-		return Usage{}, fmt.Errorf("encoded audio is %d MB, too large to send inline", len(audio)>>20)
+	return &Recording{
+		Name:       strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)),
+		MP3:        audio,
+		Profile:    profile,
+		DurationS:  dur,
+		LabelsPath: strings.TrimSuffix(path, filepath.Ext(path)) + ".labels.txt",
+	}, nil
+}
+
+func analyzeRecording(c *Client, rec *Recording, outDir string, dryRun, hint bool) (Usage, error) {
+	profile := rec.Profile
+	fmt.Printf("Duration %s · DSP: %.1f BPM (conf %.2f), %s, beat phase %.0f ms\n",
+		fmtTime(rec.DurationS), profile.BPM, profile.TempoConfidence, profile.Key, profile.BeatPhaseMS)
+	if len(rec.MP3) > maxInlineBytes {
+		return Usage{}, fmt.Errorf("encoded audio is %d MB, too large to send inline", len(rec.MP3)>>20)
 	}
-	fmt.Printf("Encoded %.1f MB mono MP3 for upload\n", float64(len(audio))/1e6)
+	fmt.Printf("Encoded %.1f MB mono MP3 for upload\n", float64(len(rec.MP3))/1e6)
 
 	if dryRun {
 		fmt.Println("Dry run: skipping Astra.")
@@ -234,7 +282,7 @@ func runSong(c *Client, path, outDir string, dryRun, hint bool) (Usage, error) {
 
 	fmt.Printf("Asking %s (effort %s)… ", c.Model, c.Effort)
 	start := time.Now()
-	text, usage, err := c.Analyze(audio, prompt)
+	text, usage, err := c.Analyze(rec.MP3, prompt)
 	elapsed := time.Since(start)
 	if err != nil {
 		return usage, err
@@ -243,7 +291,9 @@ func runSong(c *Client, path, outDir string, dryRun, hint bool) (Usage, error) {
 		elapsed.Round(time.Second), usage.InputTokens, usage.OutputTokens, usage.CostUSD())
 
 	result := map[string]any{
-		"file":       name,
+		"track":      rec.Name,
+		"artist":     rec.Artist,
+		"offset_s":   rec.OffsetS,
 		"model":      c.Model,
 		"effort":     c.Effort,
 		"hint":       hint,
@@ -255,21 +305,29 @@ func runSong(c *Client, path, outDir string, dryRun, hint bool) (Usage, error) {
 
 	m, perr := parseSongMap(text)
 	if perr == nil {
+		shiftTimes(m, rec.OffsetS)
 		snapToBeats(m, profile.BPM, profile.BeatPhaseMS)
 		result["song_map"] = m
 		printReport(m, profile)
 
-		labelsPath := strings.TrimSuffix(path, filepath.Ext(path)) + ".labels.txt"
-		if labels, err := readLabels(labelsPath); err == nil {
-			s := score(m, labels)
-			result["score"] = s
-			printScore(s)
-		} else if !errors.Is(err, os.ErrNotExist) {
-			fmt.Printf("Could not read %s: %v\n", filepath.Base(labelsPath), err)
+		if rec.LabelsPath != "" {
+			if labels, err := readLabels(rec.LabelsPath); err == nil {
+				s := score(m, labels)
+				result["score"] = s
+				printScore(s)
+			} else if !errors.Is(err, os.ErrNotExist) {
+				fmt.Printf("Could not read %s: %v\n", filepath.Base(rec.LabelsPath), err)
+			} else if !strings.HasSuffix(rec.LabelsPath, ".labels.txt") {
+				fmt.Printf("Labels file %s not found\n", rec.LabelsPath)
+			}
 		}
 	}
 
-	out := filepath.Join(outDir, strings.TrimSuffix(name, filepath.Ext(name))+".json")
+	base := rec.Name
+	if rec.Artist != "" {
+		base = rec.Artist + " - " + rec.Name
+	}
+	out := filepath.Join(outDir, safeFileName(base)+".json")
 	if b, err := json.MarshalIndent(result, "", "  "); err == nil {
 		if err := os.WriteFile(out, b, 0o644); err == nil {
 			fmt.Printf("Saved %s\n", out)
@@ -279,6 +337,33 @@ func runSong(c *Client, path, outDir string, dryRun, hint bool) (Usage, error) {
 		return usage, fmt.Errorf("could not parse Astra's reply (raw text saved): %w", perr)
 	}
 	return usage, nil
+}
+
+// shiftTimes moves every time from recording time to song time.
+func shiftTimes(m *SongMap, offset float64) {
+	if offset == 0 {
+		return
+	}
+	for i := range m.Sections {
+		m.Sections[i].StartS += offset
+		m.Sections[i].EndS += offset
+	}
+	for i := range m.Events {
+		m.Events[i].TimeS += offset
+	}
+	for i := range m.EnergyCurve {
+		m.EnergyCurve[i].TimeS += offset
+	}
+}
+
+func safeFileName(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if strings.ContainsRune(`/\:*?"<>|`, r) || r < 32 {
+			return '_'
+		}
+		return r
+	}, s)
+	return strings.TrimSpace(s)
 }
 
 // ---- Audio (ffmpeg) ----
@@ -315,7 +400,13 @@ func dspProfile(path string, dur float64) (*analyzer.TrackProfile, error) {
 	}
 
 	name := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
-	sess := analyzer.NewSession(name, "", int(offset*1000))
+	return dspFromSamples(samples, name, "", int(offset*1000))
+}
+
+// dspFromSamples runs the analyzer on mono 44.1 kHz samples that start
+// startMS into the song.
+func dspFromSamples(samples []float64, track, artist string, startMS int) (*analyzer.TrackProfile, error) {
+	sess := analyzer.NewSession(track, artist, startMS)
 	const chunk = 4096
 	for i := 0; i < len(samples); i += chunk {
 		sess.Feed(samples[i:min(i+chunk, len(samples))])
