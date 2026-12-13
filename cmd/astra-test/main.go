@@ -157,12 +157,20 @@ func main() {
 	device := flag.String("device", "BlackHole", "audio input for -listen: BlackHole for audio played on this Mac, or a mic name (e.g. \"Studio Display\") to hear speakers like Sonos")
 	labels := flag.String("labels", "", "ground-truth timings file for -listen mode")
 	noSpotify := flag.Bool("no-spotify", false, "in -listen mode, don't read the Spotify app (use when playing from something else)")
+	retry := flag.Bool("retry", false, "resend recordings saved after a failed Astra call (in <out>/pending)")
+	force := flag.Bool("force", false, "analyze songs again even if they already have a song map")
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "usage: astra-test [flags] song.mp3 [song2.m4a ...]\n       astra-test [flags] -listen\n\n")
+		fmt.Fprintf(os.Stderr, "usage: astra-test [flags] song.mp3 [song2.m4a ...]\n       astra-test [flags] -listen\n       astra-test [flags] -retry\n\n")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
-	if *listen == (flag.NArg() > 0) {
+	modes := 0
+	for _, on := range []bool{*listen, *retry, flag.NArg() > 0} {
+		if on {
+			modes++
+		}
+	}
+	if modes != 1 {
 		flag.Usage()
 		os.Exit(2)
 	}
@@ -203,6 +211,10 @@ func main() {
 			fmt.Println("\nCanceled; nothing was sent.")
 			os.Exit(130)
 		}
+		if errors.Is(err, errAlreadyMapped) {
+			fmt.Printf("%v. Skipped; use -force to analyze it again.\n", err)
+			return
+		}
 		if err != nil {
 			failed++
 			fmt.Fprintf(os.Stderr, "\n%s: %v\n", label, err)
@@ -210,15 +222,35 @@ func main() {
 	}
 	if *listen {
 		run("listening", func() (*Recording, error) {
-			rec, err := listenRecording(*device, !*noSpotify)
+			skip := func(name, artist string) bool { return !*force && alreadyMapped(*outDir, name, artist) }
+			rec, err := listenRecording(*device, !*noSpotify, skip)
 			if rec != nil {
 				rec.LabelsPath = *labels
 			}
 			return rec, err
 		})
 	}
+	if *retry {
+		pending, err := listPending(*outDir)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		if len(pending) == 0 {
+			fmt.Println("No saved recordings to retry.")
+		}
+		for _, meta := range pending {
+			run("retry: "+strings.TrimSuffix(filepath.Base(meta), ".json"), func() (*Recording, error) { return loadPending(meta) })
+		}
+	}
 	for _, path := range flag.Args() {
-		run(filepath.Base(path), func() (*Recording, error) { return fileRecording(path) })
+		run(filepath.Base(path), func() (*Recording, error) {
+			name := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
+			if !*force && alreadyMapped(*outDir, name, "") {
+				return nil, fmt.Errorf("%q is %w", name, errAlreadyMapped)
+			}
+			return fileRecording(path)
+		})
 	}
 	if !*dryRun {
 		fmt.Printf("\nTotal: %d input + %d output tokens ≈ $%.3f (approx. prices)\n",
@@ -239,6 +271,9 @@ type Recording struct {
 	// Astra's times so everything is on the song's own clock.
 	OffsetS    float64
 	LabelsPath string
+	// PendingPath is set when the recording was loaded for -retry; the
+	// saved copy is deleted once Astra succeeds.
+	PendingPath string
 }
 
 func fileRecording(path string) (*Recording, error) {
@@ -291,7 +326,18 @@ func analyzeRecording(c *Client, rec *Recording, outDir string, dryRun, hint boo
 	text, usage, err := c.Analyze(rec.MP3, prompt)
 	elapsed := time.Since(start)
 	if err != nil {
+		fmt.Println("failed.")
+		if rec.PendingPath == "" {
+			if p, serr := savePending(outDir, rec, err); serr == nil {
+				fmt.Printf("Kept the recording (%s) so you can resend it without listening again:\n  go run ./cmd/astra-test -retry\n", p)
+			} else {
+				fmt.Printf("Could not keep the recording for a retry: %v\n", serr)
+			}
+		}
 		return usage, err
+	}
+	if rec.PendingPath != "" {
+		removePending(rec.PendingPath)
 	}
 	fmt.Printf("done in %s · %d in / %d out tokens ≈ $%.3f\n",
 		elapsed.Round(time.Second), usage.InputTokens, usage.OutputTokens, usage.CostUSD())
@@ -329,11 +375,7 @@ func analyzeRecording(c *Client, rec *Recording, outDir string, dryRun, hint boo
 		}
 	}
 
-	base := rec.Name
-	if rec.Artist != "" {
-		base = rec.Artist + " - " + rec.Name
-	}
-	out := filepath.Join(outDir, safeFileName(base)+".json")
+	out := resultPath(outDir, rec.Name, rec.Artist)
 	if b, err := json.MarshalIndent(result, "", "  "); err == nil {
 		if err := os.WriteFile(out, b, 0o644); err == nil {
 			fmt.Printf("Saved %s\n", out)

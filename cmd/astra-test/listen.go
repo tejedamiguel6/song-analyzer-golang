@@ -308,7 +308,10 @@ func trimSilence(x []float64, threshold float64) []float64 {
 //
 // With useSpotify false the Spotify app is ignored (for other players, or
 // when Spotify is playing on a different device and only controlled here).
-func listenRecording(device string, useSpotify bool) (*Recording, error) {
+//
+// skip, if set, is asked once Spotify names the song; returning true abandons
+// the recording (the song is already mapped) and returns errAlreadyMapped.
+func listenRecording(device string, useSpotify bool, skip func(name, artist string) bool) (*Recording, error) {
 	pipe, devName, closeCapture, err := openCapture(device)
 	if err != nil {
 		return nil, err
@@ -374,6 +377,10 @@ func listenRecording(device string, useSpotify bool) (*Recording, error) {
 					offset = s.PositionS - time.Since(startedAt).Seconds()
 					mu.Unlock()
 					fmt.Printf("  Song: “%s” by %s (%s into the track)\n", s.Name, s.Artist, fmtTime(s.PositionS))
+					if skip != nil && skip(s.Name, s.Artist) {
+						stop <- reasonAlreadyMapped
+						return
+					}
 					watchSpotify(s.ID, stop)
 					return
 				}
@@ -407,6 +414,12 @@ func listenRecording(device string, useSpotify bool) (*Recording, error) {
 			return nil, err
 		}
 		return nil, fmt.Errorf("%w. Check that Spotify is playing on this Mac, its sound output goes to BlackHole (e.g. a Multi-Output Device), and this terminal app has Microphone permission", err)
+	}
+	if reason == reasonAlreadyMapped {
+		mu.Lock()
+		name, artist := start.Name, start.Artist
+		mu.Unlock()
+		return nil, fmt.Errorf("“%s” by %s is %w", name, artist, errAlreadyMapped)
 	}
 	dur := float64(len(samples)) / analyzer.SampleRate
 	fmt.Printf("■ Stopped (%s) after %s\n", reason, fmtTime(dur))
