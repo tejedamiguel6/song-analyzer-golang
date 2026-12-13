@@ -152,3 +152,25 @@ func TestShiftTimesAndSafeFileName(t *testing.T) {
 		t.Errorf("safeFileName = %q", got)
 	}
 }
+
+func TestRecordWarnsOnDigitalSilence(t *testing.T) {
+	cfg := testCfg()
+	cfg.WaitS = 12
+	var calls []bool
+	cfg.OnWait = func(_ float64, allZero bool) { calls = append(calls, allZero) }
+	recordSong(bytes.NewReader(pcm("000000000000", 1)), cfg, nil, nil, nil)
+	if len(calls) != 2 || !calls[0] || !calls[1] {
+		t.Errorf("pure zeros: calls = %v, want two allZero=true", calls)
+	}
+
+	// Faint noise below the threshold is quiet but not digital silence.
+	var b bytes.Buffer
+	for i := 0; i < 6*sr; i++ {
+		binary.Write(&b, binary.LittleEndian, float32(0.0001))
+	}
+	calls = nil
+	recordSong(bytes.NewReader(b.Bytes()), cfg, nil, nil, nil)
+	if len(calls) != 1 || calls[0] {
+		t.Errorf("faint noise: calls = %v, want one allZero=false", calls)
+	}
+}

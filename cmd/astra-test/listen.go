@@ -123,6 +123,10 @@ type recorderConfig struct {
 	MinS        float64 // …but only once at least this much is recorded
 	MaxS        float64 // hard cap (Astra's 20-minute limit)
 	ChunkFrames int     // samples per read (0.1 s)
+	// OnWait, if set, is called after every 5 s of waiting for sound.
+	// allZero is true when every sample so far was exactly 0, which is what
+	// macOS delivers when the app lacks Microphone permission.
+	OnWait func(waitedS float64, allZero bool)
 }
 
 var defaultRecorder = recorderConfig{
@@ -146,6 +150,8 @@ func recordSong(r io.Reader, cfg recorderConfig, stop <-chan string, cancel <-ch
 	var out, preroll []float64
 	started := false
 	waited, silent := 0, 0 // in samples
+	allZero := true
+	nextWait := 5 * analyzer.SampleRate
 	for {
 		select {
 		case <-cancel:
@@ -176,6 +182,16 @@ func recordSong(r io.Reader, cfg recorderConfig, stop <-chan string, cancel <-ch
 		case !started:
 			preroll = append(preroll[:0], c...)
 			waited += frames
+			for _, v := range c {
+				if v != 0 {
+					allZero = false
+					break
+				}
+			}
+			if cfg.OnWait != nil && waited >= nextWait {
+				cfg.OnWait(float64(waited)/sr, allZero)
+				nextWait += 5 * analyzer.SampleRate
+			}
 			if float64(waited)/sr >= cfg.WaitS {
 				return nil, "", fmt.Errorf("no sound for %.0fs", cfg.WaitS)
 			}
@@ -286,12 +302,27 @@ func listenRecording(device string) (*Recording, error) {
 		}
 	}
 
-	samples, reason, err := recordSong(pipe, defaultRecorder, stop, cancel, onStart)
+	cfg := defaultRecorder
+	warned := false
+	cfg.OnWait = func(waitedS float64, allZero bool) {
+		switch {
+		case allZero && !warned:
+			warned = true
+			fmt.Println("\n⚠ BlackHole is giving pure digital silence. If music is playing, macOS is")
+			fmt.Println("  almost certainly blocking audio input for this terminal app: open System")
+			fmt.Println("  Settings → Privacy & Security → Microphone, turn on the app you're running")
+			fmt.Println("  this in (e.g. Visual Studio Code), quit and reopen it, then try again.")
+			fmt.Println("  Press Ctrl+C to quit.")
+		case !allZero && int(waitedS)%30 == 0:
+			fmt.Printf("…still waiting for sound (%.0fs). Is Spotify playing on this Mac?\n", waitedS)
+		}
+	}
+	samples, reason, err := recordSong(pipe, cfg, stop, cancel, onStart)
 	if err != nil {
 		if errors.Is(err, errCanceled) {
 			return nil, err
 		}
-		return nil, fmt.Errorf("%w. Is your Mac's sound output going to BlackHole (e.g. a Multi-Output Device)?", err)
+		return nil, fmt.Errorf("%w. Check that Spotify is playing on this Mac, its sound output goes to BlackHole (e.g. a Multi-Output Device), and this terminal app has Microphone permission", err)
 	}
 	dur := float64(len(samples)) / analyzer.SampleRate
 	fmt.Printf("■ Stopped (%s) after %s\n", reason, fmtTime(dur))
