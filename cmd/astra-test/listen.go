@@ -14,11 +14,11 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/gordonklaus/portaudio"
 	analyzer "github.com/tejedamiguel6/song-analyzer-golang"
 )
 
@@ -76,42 +76,97 @@ func parseSpotify(s string) (*SpotifyState, error) {
 	}, nil
 }
 
-var avDeviceRe = regexp.MustCompile(`\[(\d+)\] (.+)$`)
-
-// findAudioDevice returns the avfoundation index of the first audio input
-// whose name contains want (case-insensitive), plus the names it saw.
-func findAudioDevice(listing, want string) (int, []string) {
-	inAudio := false
+// openCapture opens the first input device whose name contains want
+// (case-insensitive) with PortAudio, the same way casambi-go captures
+// BlackHole, and returns mono float32 little-endian PCM at the analyzer's
+// sample rate as a stream. (ffmpeg's avfoundation input drops ~10% of
+// BlackHole's audio, which squeezes the recording and inflates BPM.)
+func openCapture(want string) (io.Reader, func(), error) {
+	if err := portaudio.Initialize(); err != nil {
+		return nil, nil, fmt.Errorf("PortAudio: %w", err)
+	}
+	devices, err := portaudio.Devices()
+	if err != nil {
+		portaudio.Terminate()
+		return nil, nil, err
+	}
+	var dev *portaudio.DeviceInfo
 	var names []string
-	idx := -1
-	for _, line := range strings.Split(listing, "\n") {
-		if strings.Contains(line, "audio devices:") {
-			inAudio = true
+	for _, d := range devices {
+		if d.MaxInputChannels == 0 {
 			continue
 		}
-		if !inAudio {
-			continue
-		}
-		m := avDeviceRe.FindStringSubmatch(strings.TrimSpace(line))
-		if m == nil {
-			continue
-		}
-		names = append(names, m[2])
-		if idx < 0 && strings.Contains(strings.ToLower(m[2]), strings.ToLower(want)) {
-			idx, _ = strconv.Atoi(m[1])
+		names = append(names, d.Name)
+		if dev == nil && strings.Contains(strings.ToLower(d.Name), strings.ToLower(want)) {
+			dev = d
 		}
 	}
-	return idx, names
-}
+	if dev == nil {
+		portaudio.Terminate()
+		return nil, nil, fmt.Errorf("no audio input matching %q (found: %s)", want, strings.Join(names, ", "))
+	}
 
-func lookupAudioDevice(want string) (int, error) {
-	// Listing always "fails" with no input; the device list is on stderr.
-	out, _ := exec.Command("ffmpeg", "-hide_banner", "-f", "avfoundation", "-list_devices", "true", "-i", "").CombinedOutput()
-	idx, names := findAudioDevice(string(out), want)
-	if idx < 0 {
-		return 0, fmt.Errorf("no audio input matching %q (found: %s)", want, strings.Join(names, ", "))
+	channels := min(dev.MaxInputChannels, 2)
+	frames := analyzer.SampleRate / 20 // 50 ms
+	in := make([]float32, frames*channels)
+	stream, err := portaudio.OpenStream(portaudio.StreamParameters{
+		Input: portaudio.StreamDeviceParameters{
+			Device:   dev,
+			Channels: channels,
+			Latency:  dev.DefaultHighInputLatency,
+		},
+		SampleRate:      analyzer.SampleRate,
+		FramesPerBuffer: frames,
+	}, in)
+	if err != nil {
+		portaudio.Terminate()
+		return nil, nil, fmt.Errorf("open %s: %w", dev.Name, err)
 	}
-	return idx, nil
+	if err := stream.Start(); err != nil {
+		stream.Close()
+		portaudio.Terminate()
+		return nil, nil, fmt.Errorf("start %s: %w", dev.Name, err)
+	}
+
+	pr, pw := io.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		out := make([]byte, frames*4)
+		overflows := 0
+		for {
+			if err := stream.Read(); err != nil {
+				if errors.Is(err, portaudio.InputOverflowed) {
+					overflows++
+				} else {
+					pw.CloseWithError(err)
+					return
+				}
+			}
+			for i := 0; i < frames; i++ {
+				var v float32
+				for c := 0; c < channels; c++ {
+					v += in[i*channels+c]
+				}
+				binary.LittleEndian.PutUint32(out[i*4:], math.Float32bits(v/float32(channels)))
+			}
+			if _, err := pw.Write(out); err != nil {
+				if overflows > 0 {
+					fmt.Fprintf(os.Stderr, "(audio input overflowed %d times)\n", overflows)
+				}
+				return // reader closed: recording finished
+			}
+		}
+	}()
+
+	closeFn := func() {
+		pr.Close() // unblocks the writer goroutine
+		<-done
+		stream.Stop()
+		stream.Close()
+		portaudio.Terminate()
+	}
+	return pr, closeFn, nil
 }
 
 // recorderConfig sets when recording starts and stops. All durations are
@@ -249,26 +304,15 @@ func trimSilence(x []float64, threshold float64) []float64 {
 // listenRecording records one song from the named input device and turns it
 // into a Recording whose times are in the song's own clock when Spotify can
 // tell us where playback was when recording began.
-func listenRecording(device string) (*Recording, error) {
-	idx, err := lookupAudioDevice(device)
+//
+// With useSpotify false the Spotify app is ignored (for other players, or
+// when Spotify is playing on a different device and only controlled here).
+func listenRecording(device string, useSpotify bool) (*Recording, error) {
+	pipe, closeCapture, err := openCapture(device)
 	if err != nil {
 		return nil, err
 	}
-
-	cmd := exec.Command("ffmpeg", "-v", "error", "-f", "avfoundation", "-i", fmt.Sprintf(":%d", idx),
-		"-ac", "1", "-ar", strconv.Itoa(analyzer.SampleRate), "-f", "f32le", "-")
-	cmd.Stderr = os.Stderr
-	pipe, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, err
-	}
-	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("start recording: %w", err)
-	}
-	defer func() {
-		cmd.Process.Kill()
-		cmd.Wait()
-	}()
+	defer closeCapture()
 
 	stop := make(chan string, 4)
 	cancel := make(chan struct{})
@@ -281,18 +325,28 @@ func listenRecording(device string) (*Recording, error) {
 		}
 	}()
 	go func() {
-		bufio.NewReader(os.Stdin).ReadString('\n')
-		stop <- "you pressed Enter"
+		// Only a real Enter stops; no terminal (EOF) must not.
+		if _, err := bufio.NewReader(os.Stdin).ReadString('\n'); err == nil {
+			stop <- "you pressed Enter"
+		}
 	}()
 
-	fmt.Println("Listening on BlackHole. Play a song in Spotify from the start.")
-	fmt.Println("Recording stops when the track changes or pauses, or after 5 s of silence.")
+	if useSpotify {
+		fmt.Println("Listening on BlackHole. Play a song in Spotify on this Mac, from the start.")
+		fmt.Println("Recording stops when the track changes or pauses, or after 5 s of silence.")
+	} else {
+		fmt.Println("Listening on BlackHole. Play a song from the start; recording stops after 5 s of silence.")
+	}
 	fmt.Println("Press Enter to stop early and analyze, Ctrl+C to quit without sending.")
 
 	var start *SpotifyState
 	var startedAt time.Time
 	onStart := func() {
 		startedAt = time.Now()
+		if !useSpotify {
+			fmt.Println("● Recording")
+			return
+		}
 		if s, err := spotifyNow(); err == nil && s != nil && s.State == "playing" {
 			start = s
 			fmt.Printf("● Recording “%s” by %s (from %s into the track)\n", s.Name, s.Artist, fmtTime(s.PositionS))

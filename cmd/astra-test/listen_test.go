@@ -120,24 +120,6 @@ func TestParseSpotify(t *testing.T) {
 	}
 }
 
-func TestFindAudioDevice(t *testing.T) {
-	listing := `[AVFoundation indev @ 0x1] AVFoundation video devices:
-[AVFoundation indev @ 0x1] [0] FaceTime HD Camera
-[AVFoundation indev @ 0x1] [1] BlackHole Video Thing
-[AVFoundation indev @ 0x1] AVFoundation audio devices:
-[AVFoundation indev @ 0x1] [0] ZoomAudioDevice
-[AVFoundation indev @ 0x1] [1] BlackHole 2ch
-[AVFoundation indev @ 0x1] [2] MacBook Pro Microphone
-Error opening input file .`
-	idx, names := findAudioDevice(listing, "blackhole")
-	if idx != 1 || len(names) != 3 {
-		t.Errorf("idx=%d names=%v", idx, names)
-	}
-	if idx, _ := findAudioDevice(listing, "Loopback"); idx != -1 {
-		t.Errorf("missing device should give -1, got %d", idx)
-	}
-}
-
 func TestShiftTimesAndSafeFileName(t *testing.T) {
 	m := &SongMap{
 		Sections:    []Section{{StartS: 0, EndS: 10}},

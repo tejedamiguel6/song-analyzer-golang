@@ -19,7 +19,8 @@
 // moment per line, e.g. "1:04.5 drop" or "64.5 drop" (# starts a comment).
 // In listen mode, pass it with -labels.
 //
-// Requires ffmpeg and ffprobe on PATH.
+// Requires ffmpeg and ffprobe on PATH, and PortAudio for -listen
+// (brew install portaudio ffmpeg).
 package main
 
 import (
@@ -154,6 +155,7 @@ func main() {
 	listen := flag.Bool("listen", false, "record one song from Spotify through BlackHole instead of reading files")
 	device := flag.String("device", "BlackHole", "audio input to record from in -listen mode (name or part of it)")
 	labels := flag.String("labels", "", "ground-truth timings file for -listen mode")
+	noSpotify := flag.Bool("no-spotify", false, "in -listen mode, don't read the Spotify app (use when playing from something else)")
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "usage: astra-test [flags] song.mp3 [song2.m4a ...]\n       astra-test [flags] -listen\n\n")
 		flag.PrintDefaults()
@@ -204,7 +206,7 @@ func main() {
 	}
 	if *listen {
 		run("listening", func() (*Recording, error) {
-			rec, err := listenRecording(*device)
+			rec, err := listenRecording(*device, !*noSpotify)
 			if rec != nil {
 				rec.LabelsPath = *labels
 			}
