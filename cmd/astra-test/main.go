@@ -159,13 +159,21 @@ func main() {
 	noSpotify := flag.Bool("no-spotify", false, "in -listen mode, don't read the Spotify app (use when playing from something else)")
 	retry := flag.Bool("retry", false, "resend recordings saved after a failed Astra call (in <out>/pending)")
 	force := flag.Bool("force", false, "analyze songs again even if they already have a song map")
+	flag.StringVar(&gridMode, "grid", "auto", "beat grid to snap to: auto (DSP unless its confidence is low and it disagrees with Astra), dsp, or astra")
+	regrid := flag.Bool("regrid", false, "re-snap existing results in <out> to the beat grid (no API calls)")
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "usage: astra-test [flags] song.mp3 [song2.m4a ...]\n       astra-test [flags] -listen\n       astra-test [flags] -retry\n\n")
+		fmt.Fprintf(os.Stderr, "usage: astra-test [flags] song.mp3 [song2.m4a ...]\n       astra-test [flags] -listen\n       astra-test [flags] -retry\n       astra-test [flags] -regrid\n\n")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
+	switch gridMode {
+	case "auto", "dsp", "astra":
+	default:
+		fmt.Fprintln(os.Stderr, "-grid must be auto, dsp or astra")
+		os.Exit(2)
+	}
 	modes := 0
-	for _, on := range []bool{*listen, *retry, flag.NArg() > 0} {
+	for _, on := range []bool{*listen, *retry, *regrid, flag.NArg() > 0} {
 		if on {
 			modes++
 		}
@@ -173,6 +181,14 @@ func main() {
 	if modes != 1 {
 		flag.Usage()
 		os.Exit(2)
+	}
+
+	if *regrid {
+		if err := regridResults(*outDir); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
 	}
 
 	apiKey := os.Getenv("OPENAI_API_KEY")
@@ -358,9 +374,11 @@ func analyzeRecording(c *Client, rec *Recording, outDir string, dryRun, hint boo
 	m, perr := parseSongMap(text)
 	if perr == nil {
 		shiftTimes(m, rec.OffsetS)
-		snapToBeats(m, profile.BPM, profile.BeatPhaseMS)
+		grid := chooseGrid(profile, m, gridMode)
+		snapToBeats(m, grid.BPM, grid.PhaseMS)
 		result["song_map"] = m
-		printReport(m, profile)
+		result["grid"] = grid
+		printReport(m, profile, grid)
 
 		if rec.LabelsPath != "" {
 			if labels, err := readLabels(rec.LabelsPath); err == nil {
@@ -412,6 +430,51 @@ func safeFileName(s string) string {
 		return r
 	}, s)
 	return strings.TrimSpace(s)
+}
+
+// regridResults re-snaps every results file in outDir to the beat grid that
+// chooseGrid picks now, rewriting the files and printing each report.
+func regridResults(outDir string) error {
+	paths, err := filepath.Glob(filepath.Join(outDir, "*.json"))
+	if err != nil {
+		return err
+	}
+	done := 0
+	for _, path := range paths {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		var r map[string]json.RawMessage
+		if json.Unmarshal(b, &r) != nil || r["song_map"] == nil || r["dsp"] == nil {
+			continue
+		}
+		var m SongMap
+		var p analyzer.TrackProfile
+		if json.Unmarshal(r["song_map"], &m) != nil || json.Unmarshal(r["dsp"], &p) != nil {
+			fmt.Printf("%s: unreadable, skipped\n", filepath.Base(path))
+			continue
+		}
+		g := chooseGrid(&p, &m, gridMode)
+		snapToBeats(&m, g.BPM, g.PhaseMS)
+		fmt.Printf("\n━━━ %s ━━━\n", strings.TrimSuffix(filepath.Base(path), ".json"))
+		printReport(&m, &p, g)
+		for k, v := range map[string]any{"song_map": m, "grid": g} {
+			if r[k], err = json.Marshal(v); err != nil {
+				return err
+			}
+		}
+		out, err := json.MarshalIndent(r, "", "  ")
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(path, out, 0o644); err != nil {
+			return err
+		}
+		done++
+	}
+	fmt.Printf("\nRe-snapped %d result(s) in %s\n", done, outDir)
+	return nil
 }
 
 // envFileValue reads KEY=value from a dotenv-style file; "" if absent.
@@ -773,14 +836,16 @@ func fmtTime(s float64) string {
 	return fmt.Sprintf("%d:%04.1f", m, s-float64(m*60))
 }
 
-func printReport(m *SongMap, p *analyzer.TrackProfile) {
+func printReport(m *SongMap, p *analyzer.TrackProfile, g Grid) {
 	known := "doesn't recognize it"
 	if m.KnownTrack {
 		known = "thinks it's " + m.TrackGuess
 	}
 	fmt.Printf("\nAstra hears: %.1f BPM, %s, %s · %s · %s\n",
 		m.BPM, m.Key, m.TimeSignature, strings.Join(m.Genre, ", "), known)
-	fmt.Printf("DSP measured: %.1f BPM, %s\n", p.BPM, p.Key)
+	fmt.Printf("DSP measured: %.1f BPM (confidence %.2f), %s\n", p.BPM, p.TempoConfidence, p.Key)
+	fmt.Printf("Beat grid: %.1f BPM from %s (%s); Astra's moments sit %.0f ms from its beats on average\n",
+		g.BPM, map[string]string{"dsp": "the DSP", "astra": "Astra"}[g.Source], g.Reason, g.FitMS)
 
 	fmt.Printf("\nSections (%d)\n", len(m.Sections))
 	for _, s := range m.Sections {
