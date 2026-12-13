@@ -168,8 +168,11 @@ func main() {
 	}
 
 	apiKey := os.Getenv("OPENAI_API_KEY")
+	if apiKey == "" {
+		apiKey = envFileValue(".env", "OPENAI_API_KEY")
+	}
 	if apiKey == "" && !*dryRun {
-		fmt.Fprintln(os.Stderr, "OPENAI_API_KEY is not set (or pass -dry-run)")
+		fmt.Fprintln(os.Stderr, "OPENAI_API_KEY is not set. Export it, or put OPENAI_API_KEY=... in a .env file here (or pass -dry-run).")
 		os.Exit(2)
 	}
 	if err := os.MkdirAll(*outDir, 0o755); err != nil {
@@ -367,6 +370,27 @@ func safeFileName(s string) string {
 		return r
 	}, s)
 	return strings.TrimSpace(s)
+}
+
+// envFileValue reads KEY=value from a dotenv-style file; "" if absent.
+func envFileValue(path, key string) string {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "export "))
+		k, v, ok := strings.Cut(line, "=")
+		if !ok || strings.TrimSpace(k) != key {
+			continue
+		}
+		v = strings.TrimSpace(v)
+		if len(v) >= 2 && (v[0] == '"' || v[0] == '\'') && v[len(v)-1] == v[0] {
+			v = v[1 : len(v)-1]
+		}
+		return v
+	}
+	return ""
 }
 
 // ---- Audio (ffmpeg) ----

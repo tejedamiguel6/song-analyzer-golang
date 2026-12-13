@@ -178,3 +178,17 @@ func TestParseTimeRejectsBadInput(t *testing.T) {
 		}
 	}
 }
+
+func TestEnvFileValue(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ".env")
+	os.WriteFile(path, []byte("# keys\nOTHER=x\nexport OPENAI_API_KEY=\"sk-test\"\n"), 0o600)
+	if got := envFileValue(path, "OPENAI_API_KEY"); got != "sk-test" {
+		t.Errorf("got %q", got)
+	}
+	if got := envFileValue(path, "MISSING"); got != "" {
+		t.Errorf("missing key got %q", got)
+	}
+	if got := envFileValue(filepath.Join(t.TempDir(), "nope"), "OPENAI_API_KEY"); got != "" {
+		t.Errorf("missing file got %q", got)
+	}
+}
