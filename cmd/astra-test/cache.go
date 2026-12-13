@@ -59,6 +59,7 @@ type pendingMeta struct {
 	LabelsPath string                 `json:"labels_path,omitempty"`
 	Profile    *analyzer.TrackProfile `json:"dsp"`
 	Error      string                 `json:"error,omitempty"`
+	AudioFile  string                 `json:"audio_file,omitempty"` // ChatGPT exports: neutral MP3 name
 	SavedAt    time.Time              `json:"saved_at"`
 }
 

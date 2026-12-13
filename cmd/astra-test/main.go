@@ -145,6 +145,7 @@ Rules:
 - All times are seconds from the start of THIS recording, to 0.1 s precision.
 - Sections must be contiguous and cover the whole recording.
 - Report what you actually hear. Do not fill in structure from memory of the song.
+- Use only this audio: do not search the web or look up the song, its tempo or its key.
 - Prefer fewer, confident events over many guesses; include every drop, build, and entry or exit of a main instrument or the vocals.`
 
 func main() {
@@ -584,7 +585,9 @@ func dspFromSamples(samples []float64, track, artist string, startMS int) (*anal
 // reads becomes something Astra accepts, at a small inline size.
 func encodeMP3(path string) ([]byte, error) {
 	var stderr bytes.Buffer
-	cmd := exec.Command("ffmpeg", "-v", "error", "-i", path, "-vn", "-ac", "1", "-ar", "44100",
+	// -map_metadata -1 drops title/artist tags so the model hears the
+	// audio only and can't read the song's name from the file.
+	cmd := exec.Command("ffmpeg", "-v", "error", "-i", path, "-vn", "-map_metadata", "-1", "-ac", "1", "-ar", "44100",
 		"-b:a", "128k", "-f", "mp3", "-")
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()

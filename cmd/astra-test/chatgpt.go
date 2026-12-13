@@ -23,17 +23,28 @@ var exportMode bool
 
 func chatgptDir(outDir string) string { return filepath.Join(outDir, "chatgpt") }
 
-// exportFiles are the paths of one export, keyed off its base name.
+// exportFiles are the paths of one export. The prompt, details and reply
+// are named after the song so you can find them; the audio gets a neutral
+// name (recording-N.mp3) so the model can't tell which song it is hearing.
 type exportFiles struct{ Base, MP3, Prompt, Meta, Reply string }
-
-func exportPaths(outDir, name, artist string) exportFiles {
-	b := filepath.Join(chatgptDir(outDir), resultBase(name, artist))
-	return exportFiles{Base: b, MP3: b + ".mp3", Prompt: b + ".prompt.txt", Meta: b + ".meta.json", Reply: b + ".reply.txt"}
-}
 
 func exportPathsFromMeta(metaPath string) exportFiles {
 	b := strings.TrimSuffix(metaPath, ".meta.json")
-	return exportFiles{Base: b, MP3: b + ".mp3", Prompt: b + ".prompt.txt", Meta: metaPath, Reply: b + ".reply.txt"}
+	f := exportFiles{Base: b, MP3: b + ".mp3", Prompt: b + ".prompt.txt", Meta: metaPath, Reply: b + ".reply.txt"}
+	if m, err := readMeta(metaPath); err == nil && m.AudioFile != "" {
+		f.MP3 = filepath.Join(filepath.Dir(metaPath), filepath.Base(m.AudioFile))
+	}
+	return f
+}
+
+// neutralAudioName returns the first recording-N.mp3 not already in dir.
+func neutralAudioName(dir string) string {
+	for n := 1; ; n++ {
+		name := fmt.Sprintf("recording-%d.mp3", n)
+		if _, err := os.Stat(filepath.Join(dir, name)); os.IsNotExist(err) {
+			return name
+		}
+	}
 }
 
 // chatgptPrompt is the full text to paste into ChatGPT with the MP3 attached.
@@ -42,11 +53,18 @@ func chatgptPrompt(prompt string) string {
 }
 
 func saveExport(outDir string, rec *Recording, prompt string) error {
-	f := exportPaths(outDir, rec.Name, rec.Artist)
-	if err := os.MkdirAll(chatgptDir(outDir), 0o755); err != nil {
+	dir := chatgptDir(outDir)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
+	b := filepath.Join(dir, resultBase(rec.Name, rec.Artist))
+	audio := neutralAudioName(dir)
+	if old, err := readMeta(b + ".meta.json"); err == nil && old.AudioFile != "" {
+		audio = filepath.Base(old.AudioFile) // re-export of the same song: reuse its name
+	}
+	f := exportFiles{Base: b, MP3: filepath.Join(dir, audio), Prompt: b + ".prompt.txt", Meta: b + ".meta.json", Reply: b + ".reply.txt"}
 	meta, err := json.MarshalIndent(pendingMeta{
+		AudioFile:  audio,
 		Name:       rec.Name,
 		Artist:     rec.Artist,
 		OffsetS:    rec.OffsetS,
@@ -71,14 +89,14 @@ func saveExport(outDir string, rec *Recording, prompt string) error {
 			return err
 		}
 	}
-	fmt.Printf(`Exported for ChatGPT (no API call made):
-  audio:  %s
+	fmt.Printf(`Exported for ChatGPT (no API call made). The audio has a neutral name so the test stays blind:
+  audio:  %s   (this is “%s”)
   prompt: %s
 Next:
   1. In ChatGPT (GPT-6.3 Astra), attach the MP3 and paste the whole prompt file.
   2. Copy ChatGPT's reply, then run:  go run ./cmd/astra-test -import
      (or paste the reply into %s first)
-`, f.MP3, f.Prompt, filepath.Base(f.Reply))
+`, f.MP3, filepath.Base(b), f.Prompt, filepath.Base(f.Reply))
 	return nil
 }
 

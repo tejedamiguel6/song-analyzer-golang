@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -30,7 +31,7 @@ func exportSong(t *testing.T, out, name string) exportFiles {
 	if _, err := analyzeRecording(nil, rec, out, false, false); err != nil {
 		t.Fatal(err)
 	}
-	return exportPaths(out, name, "Chromatics")
+	return exportPathsFromMeta(filepath.Join(chatgptDir(out), resultBase(name, "Chromatics")+".meta.json"))
 }
 
 func TestExportWritesFilesWithoutAPICall(t *testing.T) {
@@ -134,5 +135,37 @@ func TestImportWithSeveralExports(t *testing.T) {
 	}
 	if _, err := importExports(out, "nope"); err == nil || !strings.Contains(err.Error(), "matches") {
 		t.Fatalf("no match: err=%v", err)
+	}
+}
+
+func TestExportIsBlind(t *testing.T) {
+	out := t.TempDir()
+	a := exportSong(t, out, "Shadow")
+	b := exportSong(t, out, "Cherry")
+	if filepath.Base(a.MP3) != "recording-1.mp3" || filepath.Base(b.MP3) != "recording-2.mp3" {
+		t.Fatalf("audio names = %s, %s", filepath.Base(a.MP3), filepath.Base(b.MP3))
+	}
+	for _, f := range []exportFiles{a, b} {
+		prompt, _ := os.ReadFile(f.Prompt)
+		for _, giveaway := range []string{"Shadow", "Cherry", "Chromatics"} {
+			if strings.Contains(string(prompt), giveaway) || strings.Contains(filepath.Base(f.MP3), giveaway) {
+				t.Errorf("%q leaks into what the model sees (%s)", giveaway, filepath.Base(f.MP3))
+			}
+		}
+	}
+	// Re-exporting a song keeps its audio name instead of piling up files.
+	if again := exportSong(t, out, "Shadow"); again.MP3 != a.MP3 {
+		t.Errorf("re-export audio = %s, want %s", again.MP3, a.MP3)
+	}
+	// Import removes the neutrally named audio too.
+	os.WriteFile(a.Reply, []byte(chatgptReply), 0o600)
+	if n, err := importExports(out, "shadow"); n != 1 || err != nil {
+		t.Fatalf("n=%d err=%v", n, err)
+	}
+	if _, err := os.Stat(a.MP3); !os.IsNotExist(err) {
+		t.Error("recording-1.mp3 should be deleted after import")
+	}
+	if _, err := os.Stat(b.MP3); err != nil {
+		t.Error("the other export's audio must be left alone")
 	}
 }
